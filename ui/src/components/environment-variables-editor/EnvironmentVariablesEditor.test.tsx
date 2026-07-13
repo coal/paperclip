@@ -194,6 +194,8 @@ describe("EnvironmentVariablesEditor", () => {
     render(<EnvironmentVariablesEditor value={{}} secrets={secrets} onChange={() => {}} onCreateSecret={async () => secrets[0]} />);
     expect(container.textContent).toContain("No environment variables");
     expect(nameInputs()).toHaveLength(0);
+    expect(container.textContent).not.toContain("Unsaved changes");
+    expect(saveButton()).toBeUndefined();
   });
 
   it("appends a row when + Add variable is clicked", async () => {

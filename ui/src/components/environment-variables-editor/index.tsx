@@ -71,7 +71,7 @@ function normalizedEnvKey(value: Record<string, EnvBinding> | null | undefined):
       return [name, { type: "plain", value: "" }] as const;
     })
     .sort(([left], [right]) => left.localeCompare(right));
-  return JSON.stringify(entries);
+  return entries.length > 0 ? JSON.stringify(entries) : "";
 }
 
 function cloneRows(rows: readonly EnvRow[]): EnvRow[] {

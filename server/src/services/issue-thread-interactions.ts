@@ -132,6 +132,26 @@ function isEquivalentCreateRequest(
   );
 }
 
+// A cancelled card is the author withdrawing its own ask, so every kind has to end
+// up with a result that reads as "nobody answered this" rather than as a verdict.
+// The confirmation kinds have no cancelled status of their own, hence the explicit
+// "withdrawn" outcome — an empty result would render as a silent decline.
+function buildCancelledInteractionResult(kind: string, reason: string | null) {
+  if (kind === "request_confirmation" || kind === "request_checkbox_confirmation") {
+    return { version: 1 as const, outcome: "withdrawn" as const, reason };
+  }
+  if (kind === "suggest_tasks") {
+    return { version: 1 as const, cancelled: true as const, cancellationReason: reason };
+  }
+  return {
+    version: 1 as const,
+    answers: [],
+    cancelled: true as const,
+    cancellationReason: reason,
+    summaryMarkdown: null,
+  };
+}
+
 function hydrateInteraction(
   row: IssueThreadInteractionRow,
 ): IssueThreadInteraction {
@@ -1852,7 +1872,7 @@ export function issueThreadInteractionService(db: Db) {
       return answered;
     },
 
-    cancelQuestions: async (
+    cancelInteraction: async (
       issue: { id: string; companyId: string },
       interactionId: string,
       input: CancelIssueThreadInteraction,
@@ -1869,9 +1889,6 @@ export function issueThreadInteractionService(db: Db) {
       if (current.companyId !== issue.companyId || current.issueId !== issue.id) {
         throw notFound("Interaction not found");
       }
-      if (current.kind !== "ask_user_questions") {
-        throw unprocessable("Only ask_user_questions interactions can be cancelled");
-      }
       if (current.status !== "pending") {
         throw conflict("Interaction has already been resolved");
       }
@@ -1881,13 +1898,7 @@ export function issueThreadInteractionService(db: Db) {
         .update(issueThreadInteractions)
         .set({
           status: "cancelled",
-          result: {
-            version: 1,
-            answers: [],
-            cancelled: true,
-            cancellationReason: reason,
-            summaryMarkdown: null,
-          },
+          result: buildCancelledInteractionResult(current.kind, reason),
           resolvedByAgentId: actor.agentId ?? null,
           resolvedByUserId: actor.userId ?? null,
           resolvedAt: new Date(),

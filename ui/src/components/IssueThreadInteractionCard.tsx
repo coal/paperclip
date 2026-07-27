@@ -1177,6 +1177,25 @@ function RequestConfirmationResolution({
     );
   }
 
+  if (interaction.status === "cancelled") {
+    return (
+      <div className="space-y-2">
+        <div className="flex flex-wrap items-center gap-2 text-sm leading-6 text-muted-foreground">
+          <span className="font-medium">Withdrawn by the agent</span>
+          <RequestConfirmationTargetChip interaction={interaction} target={target} tone="subtle" />
+        </div>
+        <p className="text-sm leading-6 text-muted-foreground">
+          The agent that asked for this retracted it before it was answered. No decision was recorded.
+        </p>
+        {interaction.result?.reason ? (
+          <div className="rounded-sm border-l-2 border-border px-3 py-2 text-sm leading-6 text-muted-foreground">
+            <MarkdownBody>{interaction.result.reason}</MarkdownBody>
+          </div>
+        ) : null}
+      </div>
+    );
+  }
+
   if (interaction.status === "failed") {
     return (
       <p className="text-sm leading-6 text-muted-foreground">
@@ -1539,6 +1558,25 @@ function RequestCheckboxConfirmationResolution({
 
   if (interaction.status === "expired") {
     return <RequestConfirmationResolution interaction={interaction as unknown as RequestConfirmationInteraction} />;
+  }
+
+  if (interaction.status === "cancelled") {
+    return (
+      <div className="space-y-2">
+        <div className="flex flex-wrap items-center gap-2 text-sm leading-6 text-muted-foreground">
+          <span className="font-medium">Withdrawn by the agent</span>
+          <RequestConfirmationTargetChip interaction={interaction} target={target} tone="subtle" />
+        </div>
+        <p className="text-sm leading-6 text-muted-foreground">
+          The agent that asked for this retracted it before it was answered. No decision was recorded.
+        </p>
+        {interaction.result?.reason ? (
+          <div className="rounded-sm border-l-2 border-border px-3 py-2 text-sm leading-6 text-muted-foreground">
+            <MarkdownBody>{interaction.result.reason}</MarkdownBody>
+          </div>
+        ) : null}
+      </div>
+    );
   }
 
   if (interaction.status === "failed") {

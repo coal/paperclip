@@ -18,7 +18,8 @@ const mockInteractionService = vi.hoisted(() => ({
   rejectSuggestedTasks: vi.fn(),
   expireRequestConfirmationsSupersededByHistoricalComments: vi.fn(),
   answerQuestions: vi.fn(),
-  cancelQuestions: vi.fn(),
+  cancelInteraction: vi.fn(),
+  getById: vi.fn(),
 }));
 
 const mockHeartbeatService = vi.hoisted(() => ({
@@ -281,7 +282,8 @@ describe.sequential("issue thread interaction routes", () => {
       updatedAt: "2026-04-20T12:06:00.000Z",
       resolvedAt: "2026-04-20T12:06:00.000Z",
     });
-    mockInteractionService.cancelQuestions.mockResolvedValue({
+    mockInteractionService.getById.mockResolvedValue(null);
+    mockInteractionService.cancelInteraction.mockResolvedValue({
       id: "interaction-2",
       companyId: "company-1",
       issueId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
@@ -475,7 +477,7 @@ describe.sequential("issue thread interaction routes", () => {
 
     expect(res.status).toBe(200);
     expect(res.body.status).toBe("cancelled");
-    expect(mockInteractionService.cancelQuestions).toHaveBeenCalledWith(
+    expect(mockInteractionService.cancelInteraction).toHaveBeenCalledWith(
       expect.objectContaining({ id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa" }),
       "interaction-2",
       {},
@@ -500,6 +502,107 @@ describe.sequential("issue thread interaction routes", () => {
         action: "issue.thread_interaction_cancelled",
       }),
     );
+  });
+
+  describe("agent author-cancel", () => {
+    const OTHER_AGENT_ID = "33333333-3333-4333-8333-333333333333";
+
+    function agentActor(agentId: string) {
+      return { type: "agent", agentId, companyId: "company-1", runId: null };
+    }
+
+    function pendingCard(overrides: Record<string, unknown> = {}) {
+      return {
+        id: "interaction-2",
+        companyId: "company-1",
+        issueId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+        kind: "request_confirmation",
+        status: "pending",
+        createdByAgentId: ASSIGNEE_AGENT_ID,
+        ...overrides,
+      };
+    }
+
+    function cancelRequest(app: express.Express) {
+      return request(app)
+        .post("/api/issues/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa/interactions/interaction-2/cancel")
+        .send({});
+    }
+
+    it("lets an agent withdraw a pending card it authored, without waking itself", async () => {
+      mockInteractionService.getById.mockResolvedValue(pendingCard());
+      const app = await createApp(agentActor(ASSIGNEE_AGENT_ID));
+
+      const res = await cancelRequest(app);
+
+      expect(res.status).toBe(200);
+      expect(mockInteractionService.cancelInteraction).toHaveBeenCalled();
+      // The author is also the assignee here, so a continuation wake would be the
+      // agent being woken to be told about a thing it just did.
+      expect(mockHeartbeatService.wakeup).not.toHaveBeenCalled();
+    });
+
+    it("lets an agent withdraw its own card even after the issue was reassigned", async () => {
+      // Deliberately author-only, not author-AND-assignee: assignment was already
+      // required to arm the card, so re-requiring it here would only strand a card
+      // whose issue moved on — and reassignment is a one-way door.
+      mockIssueService.getById.mockResolvedValue(createIssue({ assigneeAgentId: OTHER_AGENT_ID }));
+      mockInteractionService.getById.mockResolvedValue(pendingCard());
+      const app = await createApp(agentActor(ASSIGNEE_AGENT_ID));
+
+      const res = await cancelRequest(app);
+
+      expect(res.status).toBe(200);
+      // The new assignee is a different agent, so they do get told the card is gone.
+      expect(mockHeartbeatService.wakeup).toHaveBeenCalled();
+    });
+
+    it("refuses an agent cancelling a card authored by a different agent", async () => {
+      mockInteractionService.getById.mockResolvedValue(pendingCard({ createdByAgentId: CREATED_AGENT_ID }));
+      const app = await createApp(agentActor(ASSIGNEE_AGENT_ID));
+
+      const res = await cancelRequest(app);
+
+      expect(res.status).toBe(403);
+      expect(mockInteractionService.cancelInteraction).not.toHaveBeenCalled();
+    });
+
+    it("refuses an agent cancelling a card that is already resolved", async () => {
+      mockInteractionService.getById.mockResolvedValue(pendingCard({ status: "accepted" }));
+      const app = await createApp(agentActor(ASSIGNEE_AGENT_ID));
+
+      const res = await cancelRequest(app);
+
+      expect(res.status).toBe(403);
+      expect(mockInteractionService.cancelInteraction).not.toHaveBeenCalled();
+    });
+
+    it("still refuses an agent rejecting its own card — cancel is the only verb that opened", async () => {
+      mockInteractionService.getById.mockResolvedValue(pendingCard());
+      const app = await createApp(agentActor(ASSIGNEE_AGENT_ID));
+
+      const res = await request(app)
+        .post("/api/issues/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa/interactions/interaction-2/reject")
+        .send({});
+
+      expect(res.status).toBe(403);
+      expect(mockInteractionService.rejectInteraction).not.toHaveBeenCalled();
+    });
+
+    it("still lets an agent create a card", async () => {
+      // Creating requires a run id (issues.ts emits 401 "Agent run id required" without
+      // one), and the mocked run row resolves to CREATED_AGENT_ID.
+      const app = await createApp({ ...agentActor(CREATED_AGENT_ID), runId: "run-1" });
+
+      const res = await request(app)
+        .post("/api/issues/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa/interactions")
+        .send({
+          kind: "suggest_tasks",
+          payload: { version: 1, tasks: [{ clientKey: "task-1", title: "One" }] },
+        });
+
+      expect(res.status).toBe(201);
+    });
   });
 
   it("accepts request confirmations and wakes the current assignee when configured for accept-only wakeups", async () => {

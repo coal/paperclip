@@ -8599,11 +8599,30 @@ export function issueRoutes(
         return;
       }
       assertCompanyAccess(req, issue.companyId);
-      if (await rejectAgentIssueThreadInteractionResolution(req, res, issue)) return;
-      assertBoard(req);
+
+      // Cancel is the one resolution verb an agent may reach, and only to retract a
+      // pending card it authored itself. Accept/reject/respond stay board-only: those
+      // are the human's verdict, and an agent answering its own question to the human
+      // is exactly the abuse the board-only rule exists to prevent. Withdrawing your
+      // own unanswered ask takes nothing away from the human, so an agent that can arm
+      // a credential request is no longer unable to disarm it.
+      const existing = await issueThreadInteractionService(db).getById(interactionId);
+      const isOwnPendingCard = Boolean(
+        req.actor.type === "agent"
+        && req.actor.agentId
+        && existing
+        && existing.issueId === issue.id
+        && existing.companyId === issue.companyId
+        && existing.status === "pending"
+        && existing.createdByAgentId === req.actor.agentId,
+      );
+      if (!isOwnPendingCard) {
+        if (await rejectAgentIssueThreadInteractionResolution(req, res, issue)) return;
+        assertBoard(req);
+      }
 
       const actor = getActorInfo(req);
-      const interaction = await issueThreadInteractionService(db).cancelQuestions(issue, interactionId, req.body, {
+      const interaction = await issueThreadInteractionService(db).cancelInteraction(issue, interactionId, req.body, {
         agentId: actor.agentId,
         userId: actor.actorType === "user" ? actor.actorId : null,
       });
@@ -8628,13 +8647,19 @@ export function issueRoutes(
         },
       });
 
-      queueResolvedInteractionContinuationWakeup({
-        heartbeat,
-        issue,
-        interaction,
-        actor,
-        source: "issue.interaction.cancel",
-      });
+      // An agent withdrawing its own card on its own issue would otherwise wake itself.
+      // A withdrawal is not a response, so there is nothing to continue on — and a wake
+      // here would spend a run telling an agent about a thing it just did.
+      const withdrewOwnCardOnOwnIssue = isOwnPendingCard && issue.assigneeAgentId === req.actor.agentId;
+      if (!withdrewOwnCardOnOwnIssue) {
+        queueResolvedInteractionContinuationWakeup({
+          heartbeat,
+          issue,
+          interaction,
+          actor,
+          source: "issue.interaction.cancel",
+        });
+      }
 
       res.json(interaction);
     },

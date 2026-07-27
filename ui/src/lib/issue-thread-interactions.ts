@@ -121,6 +121,7 @@ export function buildIssueThreadInteractionSummary(
   if (interaction.kind === "request_confirmation") {
     if (interaction.status === "accepted") return "Confirmed request";
     if (interaction.status === "rejected") return "Declined request";
+    if (interaction.status === "cancelled") return "Request withdrawn by the agent";
     if (interaction.status === "expired") {
       const outcome = interaction.result?.outcome;
       if (outcome === "superseded_by_comment") return "Confirmation expired after comment";
@@ -140,6 +141,7 @@ export function buildIssueThreadInteractionSummary(
         : `Confirmed ${selectedCount} of ${optionCount} options`;
     }
     if (interaction.status === "rejected") return "Declined selection";
+    if (interaction.status === "cancelled") return "Selection withdrawn by the agent";
     if (interaction.status === "expired") {
       const outcome = interaction.result?.outcome;
       if (outcome === "superseded_by_comment") return "Selection expired after comment";

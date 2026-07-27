@@ -1724,6 +1724,64 @@ describeEmbeddedPostgres("issueThreadInteractionService", () => {
         .rejects.toThrow("no such revision exists");
     });
 
+    it("derives from the revision id even when the key segment names no such document", async () => {
+      // The SYN-1731 shape: the card says ":plan:" by rote, but the issue's document is
+      // called something else entirely. The revision id still identifies it unambiguously.
+      const { companyId, issueId, documentId, revisionIds } = await seedIssueWithPlanDocument();
+      await db.update(issueDocuments).set({ key: "disclosure-statement" });
+
+      const created = await interactionsSvc.create({ id: issueId, companyId }, {
+        kind: "request_confirmation",
+        continuationPolicy: "wake_assignee",
+        idempotencyKey: `confirmation:${issueId}:plan:${revisionIds[0]}`,
+        payload: { version: 1, prompt: "Publish the disclosure?" },
+      }, { userId: "local-board" });
+
+      expect(created.payload).toMatchObject({
+        target: {
+          type: "issue_document",
+          documentId,
+          key: "disclosure-statement",
+          revisionId: revisionIds[0],
+          revisionNumber: 1,
+        },
+      });
+    });
+
+    it("refuses a key whose document segment contradicts its revision id", async () => {
+      const { companyId, issueId, revisionIds } = await seedIssueWithPlanDocument();
+      const otherDocumentId = randomUUID();
+      const otherRevisionId = randomUUID();
+      await db.insert(documents).values({
+        id: otherDocumentId,
+        companyId,
+        title: "Notes",
+        format: "markdown",
+        latestBody: "n1",
+        latestRevisionId: otherRevisionId,
+        latestRevisionNumber: 1,
+      });
+      await db.insert(issueDocuments).values({ companyId, issueId, documentId: otherDocumentId, key: "notes" });
+      await db.insert(documentRevisions).values({
+        id: otherRevisionId,
+        companyId,
+        documentId: otherDocumentId,
+        revisionNumber: 1,
+        title: "Notes",
+        format: "markdown",
+        body: "n1",
+      });
+
+      await expect(interactionsSvc.create({ id: issueId, companyId }, {
+        kind: "request_confirmation",
+        continuationPolicy: "wake_assignee",
+        // says "notes", but the revision belongs to "plan"
+        idempotencyKey: `confirmation:${issueId}:notes:${revisionIds[0]}`,
+        payload: { version: 1, prompt: "Approve?" },
+      }, { userId: "local-board" }))
+        .rejects.toThrow("cannot both be right");
+    });
+
     it("stamps unboundDocumentKeys when nothing binds the card", async () => {
       const { companyId, issueId } = await seedIssueWithPlanDocument();
 

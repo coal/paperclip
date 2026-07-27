@@ -745,27 +745,41 @@ async function resolveRequestConfirmationBinding(db: Db | any, args: {
     const match = ISSUE_DOCUMENT_TARGET_IDEMPOTENCY_KEY_RE.exec(args.idempotencyKey);
     const namedKey = match?.[1]?.toLowerCase() ?? null;
     const namedRevisionId = match?.[2]?.toLowerCase() ?? null;
-    const document = namedKey ? issueDocs.find((doc) => doc.key === namedKey) ?? null : null;
-    if (namedKey && namedRevisionId && document) {
+    if (namedRevisionId) {
+      // Resolve off the REVISION ID, not the key segment. The segment is copied from the
+      // documented convention verbatim: of the 13 untargeted cards on this instance whose
+      // key ends in a revision id, all 13 say "plan" and 5 of them sit on an issue with no
+      // `plan` document at all — while the revision id is correct in every one. A revision
+      // id names exactly one document, so this is a lookup, not a guess.
       const [revision] = await findIssueDocumentRevisions(db, {
         companyId: args.companyId,
         issueId: args.issueId,
         revisionIds: [namedRevisionId],
       });
-      if (!revision || revision.documentId !== document.documentId) {
+      const namedKeyDocument = namedKey ? issueDocs.find((doc) => doc.key === namedKey) ?? null : null;
+      if (revision) {
+        if (namedKeyDocument && namedKeyDocument.documentId !== revision.documentId) {
+          throw unprocessable(
+            `idempotencyKey names document "${namedKey}" but revision ${namedRevisionId} belongs to `
+            + `this issue's "${revision.key}" document; the two cannot both be right`,
+          );
+        }
+        target = {
+          type: "issue_document",
+          issueId: args.issueId,
+          documentId: revision.documentId,
+          key: revision.key,
+          revisionId: namedRevisionId,
+          revisionNumber: revision.revisionNumber,
+        };
+      } else if (namedKeyDocument) {
         throw unprocessable(
           `idempotencyKey names revision ${namedRevisionId} under document "${namedKey}", `
           + `but no such revision exists on this issue's "${namedKey}" document`,
         );
       }
-      target = {
-        type: "issue_document",
-        issueId: args.issueId,
-        documentId: document.documentId,
-        key: document.key,
-        revisionId: namedRevisionId,
-        revisionNumber: revision.revisionNumber,
-      };
+      // Otherwise the trailing uuid is not a revision of this issue and the segment names
+      // no document here — an ordinary idempotency key that happens to end in a uuid.
     }
   }
 

@@ -1,5 +1,5 @@
 import { createHash, timingSafeEqual } from "node:crypto";
-import type { Request, RequestHandler } from "express";
+import type { NextFunction, Request, RequestHandler } from "express";
 import { and, eq, isNull } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import {
@@ -18,7 +18,7 @@ import type { BetterAuthSessionResult } from "../auth/better-auth.js";
 import { logger } from "./logger.js";
 import { boardAuthService } from "../services/board-auth.js";
 import { ensureHumanRoleDefaultGrants } from "../services/principal-access-compatibility.js";
-import { forbidden, unprocessable } from "../errors.js";
+import { forbidden, unauthorized, unprocessable } from "../errors.js";
 
 function hashToken(token: string) {
   return createHash("sha256").update(token).digest("hex");
@@ -132,6 +132,33 @@ async function auditAgentKeyMissingResponsibleUser(
   }
 }
 
+// SYN-2877. A Bearer was presented on the request and could not be resolved to
+// any actor. Reject it loudly rather than continuing with whatever actor the
+// request started with. `reason` is machine-readable so a caller can tell
+// "your run credential died, re-mint it" (agent_jwt_unresolved, which a
+// control-plane restart or a heartbeat outliving its TTL both produce) apart
+// from "you are not permitted" — the former is recoverable by re-minting, and
+// silently degrading it to the board identity is precisely the defect.
+type UnresolvedBearerReason =
+  | "bearer_empty"
+  | "agent_jwt_unresolved"
+  | "agent_unknown"
+  | "agent_inactive";
+
+function rejectUnresolvedBearer(req: Request, next: NextFunction, reason: UnresolvedBearerReason) {
+  req.actor = { type: "none", source: "none" };
+  logger.warn(
+    { reason, method: req.method, url: req.originalUrl, hasRunIdHeader: Boolean(req.header("x-paperclip-run-id")) },
+    "Rejected a presented Bearer credential that could not be resolved",
+  );
+  next(
+    unauthorized("Bearer credential could not be resolved", {
+      code: "AGENT_CREDENTIAL_UNRESOLVED",
+      reason,
+    }),
+  );
+}
+
 interface ActorMiddlewareOptions {
   deploymentMode: DeploymentMode;
   resolveSession?: (req: Request) => Promise<BetterAuthSessionResult | null>;
@@ -140,8 +167,38 @@ interface ActorMiddlewareOptions {
 export function actorMiddleware(db: Db, opts: ActorMiddlewareOptions): RequestHandler {
   const boardAuth = boardAuthService(db);
   return async (req, _res, next) => {
+    const runIdHeader = req.header("x-paperclip-run-id");
+
+    const authHeader = req.header("authorization")?.trim();
+    const authScheme = authHeader?.toLowerCase();
+    // Match "Bearer" with OR without a following space. Node trims header
+    // values, so a caller whose token expanded to nothing — `Bearer $UNSET_VAR`,
+    // the canonical SYN-1910 shape — arrives here as the bare word "Bearer".
+    // Requiring the trailing space would classify that as *absent* auth and
+    // hand it the board identity, which is the very bug being fixed.
+    const isBearer = authScheme === "bearer" || Boolean(authScheme?.startsWith("bearer "));
+    // Any Authorization header at all is proof the caller was not the implicit
+    // local board, whatever its scheme.
+    const hasAuthHeader = Boolean(authHeader);
+
+    // SYN-2877. The implicit board identity is what makes local_trusted mode
+    // convenient: a local caller with NO credential is treated as the human at
+    // the keyboard. It used to be seeded unconditionally, before the
+    // Authorization header was even read — so every failure branch below, each
+    // of which falls through on a bare next(), left it in place. A Bearer that
+    // was presented and could not be resolved (expired past its TTL, minted by
+    // a control-plane instance that has since restarted, revoked, malformed)
+    // therefore wrote as `local-board` with a 201 and no warning,
+    // indistinguishable in the audit log from the human typing it.
+    //
+    // Absent auth falling through to the board is the design. *Rejected* auth
+    // falling through is not the same thing and must not share the path. So the
+    // pre-seed is now withheld whenever a Bearer is present: with a credential
+    // on the request the actor starts as `none`, exactly as in `authenticated`
+    // mode, and no failure branch can silently promote the caller to the human.
+    // The explicit rejections below are the belt; this is the braces.
     req.actor =
-      opts.deploymentMode === "local_trusted"
+      opts.deploymentMode === "local_trusted" && !hasAuthHeader
         ? {
             type: "board",
             userId: "local-board",
@@ -152,10 +209,7 @@ export function actorMiddleware(db: Db, opts: ActorMiddlewareOptions): RequestHa
           }
         : { type: "none", source: "none" };
 
-    const runIdHeader = req.header("x-paperclip-run-id");
-
-    const authHeader = req.header("authorization");
-    if (!authHeader?.toLowerCase().startsWith("bearer ")) {
+    if (!isBearer) {
       if (opts.deploymentMode === "authenticated" && opts.resolveSession) {
         const cloudTenantActor = await resolveCloudTenantActor(db, req);
         if (cloudTenantActor) {
@@ -219,9 +273,9 @@ export function actorMiddleware(db: Db, opts: ActorMiddlewareOptions): RequestHa
       return;
     }
 
-    const token = authHeader.slice("bearer ".length).trim();
+    const token = authHeader!.slice("bearer".length).trim();
     if (!token) {
-      next();
+      rejectUnresolvedBearer(req, next, "bearer_empty");
       return;
     }
 
@@ -257,7 +311,10 @@ export function actorMiddleware(db: Db, opts: ActorMiddlewareOptions): RequestHa
     if (!key) {
       const claims = verifyLocalAgentJwt(token);
       if (!claims) {
-        next();
+        // Expired past its TTL, signed by a control-plane instance that has
+        // since restarted, revoked, or simply not a JWT — verifyLocalAgentJwt
+        // returns null for all of them and they are indistinguishable here.
+        rejectUnresolvedBearer(req, next, "agent_jwt_unresolved");
         return;
       }
 
@@ -268,12 +325,12 @@ export function actorMiddleware(db: Db, opts: ActorMiddlewareOptions): RequestHa
         .then((rows) => rows[0] ?? null);
 
       if (!agentRecord || agentRecord.companyId !== claims.company_id) {
-        next();
+        rejectUnresolvedBearer(req, next, "agent_unknown");
         return;
       }
 
       if (agentRecord.status === "terminated" || agentRecord.status === "pending_approval") {
-        next();
+        rejectUnresolvedBearer(req, next, "agent_inactive");
         return;
       }
 
@@ -334,8 +391,13 @@ export function actorMiddleware(db: Db, opts: ActorMiddlewareOptions): RequestHa
       .where(eq(agents.id, key.agentId))
       .then((rows) => rows[0] ?? null);
 
-    if (!agentRecord || agentRecord.status === "terminated" || agentRecord.status === "pending_approval") {
-      next();
+    if (!agentRecord) {
+      rejectUnresolvedBearer(req, next, "agent_unknown");
+      return;
+    }
+
+    if (agentRecord.status === "terminated" || agentRecord.status === "pending_approval") {
+      rejectUnresolvedBearer(req, next, "agent_inactive");
       return;
     }
 

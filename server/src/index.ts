@@ -30,6 +30,10 @@ import {
   instanceUserRoles,
 } from "@paperclipai/db";
 import detectPort from "detect-port";
+import {
+  resolveEmbeddedPostgresStartTimeoutMs,
+  startEmbeddedPostgresWithReadinessGuard,
+} from "./embedded-postgres-start.js";
 import { createApp } from "./app.js";
 import { loadConfig } from "./config.js";
 import { logger } from "./middleware/logger.js";
@@ -344,20 +348,32 @@ export async function startServer(): Promise<StartedServer> {
     let port = configuredPort;
     const logBuffer = createEmbeddedPostgresLogBuffer(120);
     const verboseEmbeddedPostgresLogs = process.env.PAPERCLIP_EMBEDDED_POSTGRES_VERBOSE === "true";
+    const embeddedPostgresStartTimeoutMs = resolveEmbeddedPostgresStartTimeoutMs(
+      process.env.PAPERCLIP_EMBEDDED_POSTGRES_START_TIMEOUT_MS,
+    );
     const appendEmbeddedPostgresLog = (message: unknown) => {
-      logBuffer.append(message);
-      if (!verboseEmbeddedPostgresLogs) {
-        return;
-      }
-      const lines = typeof message === "string"
-        ? message.split(/\r?\n/)
-        : message instanceof Error
-          ? [message.message]
-          : [String(message ?? "")];
-      for (const lineRaw of lines) {
-        const line = lineRaw.trim();
-        if (!line) continue;
-        logger.info({ embeddedPostgresLog: line }, "embedded-postgres");
+      // The wrapper calls this from its stderr `data` handler one line ABOVE
+      // the readiness check (embedded-postgres dist/index.js:185 then :187), so
+      // a throw here would skip the check and hang boot forever. A log sink
+      // must never get a vote on whether the database starts. (SYN-2872)
+      try {
+        logBuffer.append(message);
+        if (!verboseEmbeddedPostgresLogs) {
+          return;
+        }
+        const lines = typeof message === "string"
+          ? message.split(/\r?\n/)
+          : message instanceof Error
+            ? [message.message]
+            : [String(message ?? "")];
+        for (const lineRaw of lines) {
+          const line = lineRaw.trim();
+          if (!line) continue;
+          logger.info({ embeddedPostgresLog: line }, "embedded-postgres");
+        }
+      } catch {
+        // Intentionally swallowed: losing a log line is survivable, losing the
+        // readiness signal is a fleet-wide outage.
       }
     };
     const logEmbeddedPostgresFailure = (phase: "initialise" | "start", err: unknown) => {
@@ -456,8 +472,31 @@ export async function startServer(): Promise<StartedServer> {
           logger.warn("Removing stale embedded PostgreSQL lock file");
           rmSync(postmasterPidFile, { force: true });
         }
+        const startingInstance = embeddedPostgres;
         try {
-          await embeddedPostgres.start();
+          // Do not let the wrapper's stderr scrape be the only way boot can
+          // succeed: probe the server directly as well, and give up loudly if
+          // neither signal arrives. See embedded-postgres-start.ts. (SYN-2872)
+          await startEmbeddedPostgresWithReadinessGuard({
+            start: () => startingInstance.start(),
+            probeReady: async () => {
+              const actualDataDir = await getPostgresDataDirectory(
+                `postgres://paperclip:paperclip@127.0.0.1:${port}/postgres`,
+              );
+              // Identity-checked: a foreign Postgres answering on this port is
+              // not evidence that *our* cluster came up.
+              return typeof actualDataDir === "string" && resolve(actualDataDir) === resolve(dataDir);
+            },
+            timeoutMs: embeddedPostgresStartTimeoutMs,
+            port,
+            dataDir,
+            onProbeReady: (elapsedMs) => {
+              logger.warn(
+                { port, dataDir, elapsedMs },
+                "Embedded PostgreSQL is accepting connections but never wrote its readiness line to stderr; continuing on a direct connection probe. Check `logging_collector` and `log_destination` in postgresql.conf -- before SYN-2872 this hung boot forever.",
+              );
+            },
+          });
         } catch (err) {
           logEmbeddedPostgresFailure("start", err);
           throw formatEmbeddedPostgresError(err, {

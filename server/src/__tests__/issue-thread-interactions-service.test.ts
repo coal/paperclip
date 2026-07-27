@@ -42,7 +42,9 @@ describeEmbeddedPostgres("issueThreadInteractionService", () => {
     db = createDb(tempDb.connectionString);
     issuesSvc = issueService(db);
     interactionsSvc = issueThreadInteractionService(db);
-  }, 20_000);
+    // Booting embedded postgres routinely exceeds 20s on a loaded dev box, which fails the
+    // whole suite before a single test runs. The bound only needs to catch a real hang.
+  }, 120_000);
 
   afterEach(async () => {
     await db.delete(issueThreadInteractions);
@@ -1577,6 +1579,253 @@ describeEmbeddedPostgres("issueThreadInteractionService", () => {
           revisionId,
         },
       },
+    });
+  });
+
+  describe("request_confirmation document binding", () => {
+    async function seedIssueWithPlanDocument(options?: { revisionCount?: number }) {
+      const revisionCount = options?.revisionCount ?? 1;
+      const companyId = randomUUID();
+      const goalId = randomUUID();
+      const issueId = randomUUID();
+      const documentId = randomUUID();
+      const revisionIds = Array.from({ length: revisionCount }, () => randomUUID());
+
+      await db.insert(companies).values({
+        id: companyId,
+        name: "Paperclip",
+        issuePrefix: `T${companyId.replace(/-/g, "").slice(0, 6).toUpperCase()}`,
+        requireBoardApprovalForNewAgents: false,
+      });
+      await instanceSettingsService(db).updateExperimental({ enableIsolatedWorkspaces: false });
+      await db.insert(goals).values({
+        id: goalId,
+        companyId,
+        title: "Binding",
+        level: "task",
+        status: "active",
+      });
+      await db.insert(issues).values({
+        id: issueId,
+        companyId,
+        goalId,
+        title: "Parent issue",
+        status: "in_progress",
+        priority: "medium",
+      });
+      await db.insert(documents).values({
+        id: documentId,
+        companyId,
+        title: "Plan",
+        format: "markdown",
+        latestBody: `v${revisionCount}`,
+        latestRevisionId: revisionIds[revisionCount - 1],
+        latestRevisionNumber: revisionCount,
+      });
+      await db.insert(issueDocuments).values({ companyId, issueId, documentId, key: "plan" });
+      for (const [index, id] of revisionIds.entries()) {
+        await db.insert(documentRevisions).values({
+          id,
+          companyId,
+          documentId,
+          revisionNumber: index + 1,
+          title: "Plan",
+          format: "markdown",
+          body: `v${index + 1}`,
+        });
+      }
+
+      return { companyId, goalId, issueId, documentId, revisionIds };
+    }
+
+    it("derives payload.target from the documented idempotencyKey convention", async () => {
+      const { companyId, issueId, documentId, revisionIds } = await seedIssueWithPlanDocument();
+
+      const created = await interactionsSvc.create({ id: issueId, companyId }, {
+        kind: "request_confirmation",
+        continuationPolicy: "wake_assignee",
+        idempotencyKey: `confirmation:${issueId}:plan:${revisionIds[0]}`,
+        payload: { version: 1, prompt: "Approve the plan?" },
+      }, { userId: "local-board" });
+
+      expect(created.payload).toMatchObject({
+        target: {
+          type: "issue_document",
+          issueId,
+          documentId,
+          key: "plan",
+          revisionId: revisionIds[0],
+          revisionNumber: 1,
+        },
+      });
+      // Derived, so it is now unbound to nothing on this issue.
+      expect((created.payload as { unboundDocumentKeys?: string[] }).unboundDocumentKeys).toBeUndefined();
+    });
+
+    it("expires a key-derived card when the plan is rewritten", async () => {
+      const { companyId, issueId, documentId, revisionIds } = await seedIssueWithPlanDocument();
+      const nextRevisionId = randomUUID();
+
+      const created = await interactionsSvc.create({ id: issueId, companyId }, {
+        kind: "request_confirmation",
+        continuationPolicy: "wake_assignee",
+        idempotencyKey: `confirmation:${issueId}:plan:${revisionIds[0]}`,
+        payload: { version: 1, prompt: "Approve the plan?" },
+      }, { userId: "local-board" });
+
+      await db.insert(documentRevisions).values({
+        id: nextRevisionId,
+        companyId,
+        documentId,
+        revisionNumber: 2,
+        title: "Plan",
+        format: "markdown",
+        body: "v2",
+      });
+      await db.update(documents)
+        .set({ latestBody: "v2", latestRevisionId: nextRevisionId, latestRevisionNumber: 2 })
+        .where(eq(documents.id, documentId));
+
+      const expired = await interactionsSvc.expireStaleRequestConfirmationsForIssueDocument(
+        { id: issueId, companyId },
+        { id: documentId, key: "plan", latestRevisionId: nextRevisionId, latestRevisionNumber: 2 },
+        { userId: "local-board" },
+      );
+
+      expect(expired).toHaveLength(1);
+      expect(expired[0]).toMatchObject({
+        id: created.id,
+        status: "expired",
+        result: { outcome: "stale_target", staleTarget: { revisionId: revisionIds[0] } },
+      });
+    });
+
+    it("refuses an idempotencyKey that names a superseded plan revision", async () => {
+      const { companyId, issueId, revisionIds } = await seedIssueWithPlanDocument({ revisionCount: 2 });
+
+      await expect(interactionsSvc.create({ id: issueId, companyId }, {
+        kind: "request_confirmation",
+        continuationPolicy: "wake_assignee",
+        idempotencyKey: `confirmation:${issueId}:plan:${revisionIds[0]}`,
+        payload: { version: 1, prompt: "Approve the plan?" },
+      }, { userId: "local-board" }))
+        .rejects.toThrow("must reference the current issue document revision");
+    });
+
+    it("refuses an idempotencyKey naming a revision that is not on that document", async () => {
+      const { companyId, issueId } = await seedIssueWithPlanDocument();
+
+      await expect(interactionsSvc.create({ id: issueId, companyId }, {
+        kind: "request_confirmation",
+        continuationPolicy: "wake_assignee",
+        idempotencyKey: `confirmation:${issueId}:plan:${randomUUID()}`,
+        payload: { version: 1, prompt: "Approve the plan?" },
+      }, { userId: "local-board" }))
+        .rejects.toThrow("no such revision exists");
+    });
+
+    it("stamps unboundDocumentKeys when nothing binds the card", async () => {
+      const { companyId, issueId } = await seedIssueWithPlanDocument();
+
+      const created = await interactionsSvc.create({ id: issueId, companyId }, {
+        kind: "request_confirmation",
+        continuationPolicy: "wake_assignee",
+        idempotencyKey: `confirmation:${issueId}:rotate-credential`,
+        payload: { version: 1, prompt: "Rotate the credential?" },
+      }, { userId: "local-board" });
+
+      expect(created.payload).toMatchObject({ unboundDocumentKeys: ["plan"] });
+      expect((created.payload as { target?: unknown }).target).toBeUndefined();
+    });
+
+    it("refuses a card whose text names a revision it is not bound to", async () => {
+      const { companyId, issueId, revisionIds } = await seedIssueWithPlanDocument({ revisionCount: 2 });
+
+      await expect(interactionsSvc.create({ id: issueId, companyId }, {
+        kind: "request_confirmation",
+        continuationPolicy: "wake_assignee",
+        payload: {
+          version: 1,
+          prompt: "Approve the plan?",
+          detailsMarkdown: `Approving plan revision ${revisionIds[0]} verbatim.`,
+          target: {
+            type: "issue_document",
+            issueId,
+            documentId: null,
+            key: "plan",
+            revisionId: revisionIds[1],
+            revisionNumber: 2,
+          },
+        },
+      }, { userId: "local-board" }))
+        .rejects.toThrow("but is bound to");
+    });
+
+    it("refuses an untargeted card whose text names a plan revision", async () => {
+      const { companyId, issueId, revisionIds } = await seedIssueWithPlanDocument();
+
+      await expect(interactionsSvc.create({ id: issueId, companyId }, {
+        kind: "request_confirmation",
+        continuationPolicy: "wake_assignee",
+        payload: {
+          version: 1,
+          prompt: `Approve plan revision ${revisionIds[0]}?`,
+        },
+      }, { userId: "local-board" }))
+        .rejects.toThrow("carries no payload.target");
+    });
+
+    it("refuses a bound card whose text names a different revision number", async () => {
+      const { companyId, issueId, revisionIds } = await seedIssueWithPlanDocument({ revisionCount: 2 });
+
+      await expect(interactionsSvc.create({ id: issueId, companyId }, {
+        kind: "request_confirmation",
+        continuationPolicy: "wake_assignee",
+        title: "Board GO — publish §A verbatim (rev 1)",
+        payload: {
+          version: 1,
+          prompt: "Approve the plan?",
+          target: {
+            type: "issue_document",
+            issueId,
+            key: "plan",
+            revisionId: revisionIds[1],
+            revisionNumber: 2,
+          },
+        },
+      }, { userId: "local-board" }))
+        .rejects.toThrow("names revision 1 but is bound to revision 2");
+    });
+
+    it("ignores a uuid in the prose that is not a revision of this issue", async () => {
+      const { companyId, issueId } = await seedIssueWithPlanDocument();
+
+      const created = await interactionsSvc.create({ id: issueId, companyId }, {
+        kind: "request_confirmation",
+        continuationPolicy: "wake_assignee",
+        payload: {
+          version: 1,
+          prompt: "Rotate the credential?",
+          detailsMarkdown: `Wallet ${randomUUID()} is the one to rotate.`,
+        },
+      }, { userId: "local-board" });
+
+      expect(created.status).toBe("pending");
+    });
+
+    it("replays idempotently even though the server stamped the payload", async () => {
+      const { companyId, issueId, revisionIds } = await seedIssueWithPlanDocument();
+      const request = {
+        kind: "request_confirmation" as const,
+        continuationPolicy: "wake_assignee" as const,
+        idempotencyKey: `confirmation:${issueId}:plan:${revisionIds[0]}`,
+        payload: { version: 1 as const, prompt: "Approve the plan?" },
+      };
+
+      const first = await interactionsSvc.create({ id: issueId, companyId }, request, { userId: "local-board" });
+      const second = await interactionsSvc.create({ id: issueId, companyId }, request, { userId: "local-board" });
+
+      expect(second.id).toBe(first.id);
     });
   });
 

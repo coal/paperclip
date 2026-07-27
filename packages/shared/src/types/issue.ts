@@ -1003,6 +1003,8 @@ export interface RequestConfirmationPayload {
   detailsMarkdown?: string | null;
   supersedeOnUserComment?: boolean;
   target?: RequestConfirmationTarget | null;
+  /** Server-stamped. Document keys on this issue that the card is NOT bound to. */
+  unboundDocumentKeys?: string[] | null;
 }
 
 export interface RequestCheckboxConfirmationOption {
@@ -1027,6 +1029,8 @@ export interface RequestCheckboxConfirmationPayload {
   declineReasonPlaceholder?: string | null;
   supersedeOnUserComment?: boolean;
   target?: RequestConfirmationTarget | null;
+  /** Server-stamped. Document keys on this issue that the card is NOT bound to. */
+  unboundDocumentKeys?: string[] | null;
 }
 
 export interface RequestConfirmationResult {

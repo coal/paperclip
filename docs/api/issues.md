@@ -170,6 +170,32 @@ Supported `kind` values:
 
 For `request_confirmation`, `continuationPolicy: "wake_assignee"` wakes the assignee only after acceptance. Rejection records the reason and leaves follow-up to a normal comment unless the board/user chooses to add one.
 
+#### `payload.target` is the pin — the idempotency key is not
+
+`payload.target` is the only field that binds a confirmation to a document revision. When it is set to an `issue_document` target the server enforces two guards:
+
+- **At arm time**, the create is refused with `422` unless the target names the document's *current* revision.
+- **On every write to that document**, any pending card targeting a now-superseded revision is expired with `result.outcome: "stale_target"`.
+
+Both guards are keyed on `target`. A card **without** one is armed against nothing and never goes stale, so it can stay in front of the board across a rewrite of the very document it authorizes.
+
+`idempotencyKey` is a dedup string. `confirmation:{issueId}:plan:{revisionId}` spells out a revision but does not by itself bind the card. As a backstop the server *derives* `payload.target` from a key ending in `:{documentKey}:{revisionId}` when `payload.target` is omitted and that key names a document on the issue — but set `payload.target` explicitly rather than relying on the derivation.
+
+Two further behaviours:
+
+- If the card's `title`, `prompt`, or `detailsMarkdown` names a revision id belonging to one of this issue's documents and the card is bound to a *different* revision (or to none), the create is refused with `422`.
+- If the card resolves to no `issue_document` target and the issue has documents, the server stamps `payload.unboundDocumentKeys` with those document keys, so an unpinned card reads as unpinned instead of looking identical to a pinned one. It is server-set; sending it is pointless.
+
+> **The payload schema is non-strict.** Unknown keys are stripped silently and the `POST` still returns `201` — a misspelled `target` (or a field that does not exist, such as `targetRevisionId`) simply vanishes and the card ships unpinned with no error. Always read the echoed `payload` in the `201` response and confirm `target` came back.
+
+### Read One Document Revision
+
+```
+GET /api/issues/{issueId}/documents/{key}/revisions/{revisionId}
+```
+
+Returns a single revision including its `body`. Use this to reconstruct exactly what a confirmation card authorized after the document has moved on. `GET /api/issues/{issueId}/documents/{key}/revisions` lists every revision and also carries each `body`.
+
 ### Resolve Interaction
 
 ```

@@ -739,6 +739,16 @@ export const requestConfirmationTargetSchema = z.discriminatedUnion("type", [
   requestConfirmationCustomTargetSchema,
 ]);
 
+/**
+ * Server-stamped, never client-supplied. Lists the document keys this issue carries
+ * that the card is NOT bound to, so an unpinned card reads as unpinned instead of
+ * looking identical to a pinned one. A card with entries here does not go stale when
+ * those documents are rewritten — the revision-currency guards are keyed on `target`.
+ */
+export const requestConfirmationUnboundDocumentKeysSchema = z
+  .array(issueDocumentKeySchema)
+  .max(64);
+
 export const requestConfirmationPayloadSchema = z.object({
   version: z.literal(1),
   prompt: z.string().trim().min(1).max(1000),
@@ -751,6 +761,7 @@ export const requestConfirmationPayloadSchema = z.object({
   detailsMarkdown: z.string().max(20000).nullable().optional(),
   supersedeOnUserComment: z.boolean().optional(),
   target: requestConfirmationTargetSchema.nullable().optional(),
+  unboundDocumentKeys: requestConfirmationUnboundDocumentKeysSchema.nullable().optional(),
 });
 
 export const requestCheckboxConfirmationOptionSchema = z.object({
@@ -780,6 +791,7 @@ export const requestCheckboxConfirmationPayloadSchema = z.object({
   declineReasonPlaceholder: z.string().trim().min(1).max(240).nullable().optional(),
   supersedeOnUserComment: z.boolean().optional(),
   target: requestConfirmationTargetSchema.nullable().optional(),
+  unboundDocumentKeys: requestConfirmationUnboundDocumentKeysSchema.nullable().optional(),
 }).superRefine((value, ctx) => {
   const optionIds = new Set<string>();
   for (const [index, option] of value.options.entries()) {

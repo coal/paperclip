@@ -3,6 +3,7 @@ import { and, asc, eq, inArray, isNotNull } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import {
   agents,
+  documentRevisions,
   documents,
   heartbeatRuns,
   issueComments,
@@ -124,7 +125,10 @@ function isEquivalentCreateRequest(
     && (row.summary ?? null) === (input.summary ?? null)
     && (row.createdByAgentId ?? null) === (actor.agentId ?? null)
     && (row.createdByUserId ?? null) === (actor.userId ?? null)
-    && isDeepStrictEqual(row.payload, input.payload)
+    && (() => {
+      const comparable = withoutServerStampedPayloadFields(row.payload, input.payload);
+      return isDeepStrictEqual(comparable.row, comparable.input);
+    })()
   );
 }
 
@@ -649,6 +653,191 @@ async function assertRequestConfirmationTargetIsCurrent(db: Db | any, args: {
   }
 }
 
+/**
+ * The documented plan-approval convention is
+ * `idempotencyKey: confirmation:{issueId}:plan:{revisionId}`. Nothing used to parse that
+ * string — it was a dedup key that merely looked like a pin, so a card following the
+ * convention to the letter was bound to nothing and never went stale. This matches the
+ * trailing `:{documentKey}:{revisionId}` so the convention means what it says.
+ */
+const ISSUE_DOCUMENT_TARGET_IDEMPOTENCY_KEY_RE =
+  /:([a-z0-9][a-z0-9_-]*):([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i;
+
+const REVISION_UUID_GLOBAL_RE = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi;
+
+/** `rev 6`, `revision 7`, `rev. #3` — the human way a card names the revision it authorizes. */
+const REVISION_NUMBER_GLOBAL_RE = /\brev(?:ision)?\.?\s*#?(\d{1,6})\b/gi;
+
+async function listIssueDocumentSummaries(db: Db | any, args: {
+  companyId: string;
+  issueId: string;
+}): Promise<Array<{
+  documentId: string;
+  key: string;
+  latestRevisionId: string | null;
+  latestRevisionNumber: number;
+}>> {
+  return db
+    .select({
+      documentId: issueDocuments.documentId,
+      key: issueDocuments.key,
+      latestRevisionId: documents.latestRevisionId,
+      latestRevisionNumber: documents.latestRevisionNumber,
+    })
+    .from(issueDocuments)
+    .innerJoin(documents, eq(issueDocuments.documentId, documents.id))
+    .where(and(
+      eq(issueDocuments.companyId, args.companyId),
+      eq(issueDocuments.issueId, args.issueId),
+    ));
+}
+
+async function findIssueDocumentRevisions(db: Db | any, args: {
+  companyId: string;
+  issueId: string;
+  revisionIds: string[];
+}): Promise<Array<{ id: string; documentId: string; key: string; revisionNumber: number }>> {
+  if (args.revisionIds.length === 0) return [];
+  return db
+    .select({
+      id: documentRevisions.id,
+      documentId: documentRevisions.documentId,
+      key: issueDocuments.key,
+      revisionNumber: documentRevisions.revisionNumber,
+    })
+    .from(documentRevisions)
+    .innerJoin(issueDocuments, eq(issueDocuments.documentId, documentRevisions.documentId))
+    .where(and(
+      eq(documentRevisions.companyId, args.companyId),
+      inArray(documentRevisions.id, args.revisionIds),
+      eq(issueDocuments.issueId, args.issueId),
+    ));
+}
+
+/**
+ * Works out what revision a confirmation card is actually bound to, and what it is
+ * demonstrably NOT bound to.
+ *
+ * `payload.target` stays optional — 342 of the 379 confirmation cards on this instance
+ * carry no target and sit on an issue that has documents, so requiring it outright would
+ * refuse ~90% of legitimate cards. Instead: derive the pin where the caller has already
+ * named a revision, refuse a card whose own text names a revision it is not bound to, and
+ * record the unbound document keys so an unpinned card stops looking pinned.
+ */
+async function resolveRequestConfirmationBinding(db: Db | any, args: {
+  companyId: string;
+  issueId: string;
+  payload: {
+    prompt?: string | null;
+    detailsMarkdown?: string | null;
+    target?: RequestConfirmationTarget | null;
+  };
+  idempotencyKey?: string | null;
+  title?: string | null;
+}): Promise<{ target: RequestConfirmationTarget | null; unboundDocumentKeys: string[] }> {
+  const issueDocs = await listIssueDocumentSummaries(db, {
+    companyId: args.companyId,
+    issueId: args.issueId,
+  });
+  let target: RequestConfirmationTarget | null = args.payload.target ?? null;
+
+  if (!target && args.idempotencyKey) {
+    const match = ISSUE_DOCUMENT_TARGET_IDEMPOTENCY_KEY_RE.exec(args.idempotencyKey);
+    const namedKey = match?.[1]?.toLowerCase() ?? null;
+    const namedRevisionId = match?.[2]?.toLowerCase() ?? null;
+    const document = namedKey ? issueDocs.find((doc) => doc.key === namedKey) ?? null : null;
+    if (namedKey && namedRevisionId && document) {
+      const [revision] = await findIssueDocumentRevisions(db, {
+        companyId: args.companyId,
+        issueId: args.issueId,
+        revisionIds: [namedRevisionId],
+      });
+      if (!revision || revision.documentId !== document.documentId) {
+        throw unprocessable(
+          `idempotencyKey names revision ${namedRevisionId} under document "${namedKey}", `
+          + `but no such revision exists on this issue's "${namedKey}" document`,
+        );
+      }
+      target = {
+        type: "issue_document",
+        issueId: args.issueId,
+        documentId: document.documentId,
+        key: document.key,
+        revisionId: namedRevisionId,
+        revisionNumber: revision.revisionNumber,
+      };
+    }
+  }
+
+  const boundRevisionId = target?.type === "issue_document" ? target.revisionId.toLowerCase() : null;
+  const cardText = [args.title, args.payload.prompt, args.payload.detailsMarkdown]
+    .filter((part): part is string => typeof part === "string" && part.length > 0)
+    .join("\n");
+  const namedRevisionIds = [
+    ...new Set((cardText.match(REVISION_UUID_GLOBAL_RE) ?? []).map((v) => v.toLowerCase())),
+  ].filter((candidate) => candidate !== boundRevisionId);
+  // Only a uuid that really is a revision of one of this issue's documents is a
+  // disagreement; any other uuid in the prose is just a uuid.
+  const [disagreement] = await findIssueDocumentRevisions(db, {
+    companyId: args.companyId,
+    issueId: args.issueId,
+    revisionIds: namedRevisionIds,
+  });
+  if (disagreement) {
+    throw unprocessable(
+      boundRevisionId
+        ? `request_confirmation names issue document revision ${disagreement.id} but is bound to ${boundRevisionId}; `
+          + "set payload.target to the revision the card actually authorizes"
+        : `request_confirmation names issue document revision ${disagreement.id} but carries no payload.target; `
+          + "an untargeted card is never expired when that document is rewritten, so set payload.target",
+    );
+  }
+
+  // A bound card that says "rev 6" in its own title while pointing at revision 7 is
+  // telling the board one thing and the guard another. Only checked when the card IS
+  // bound — an unbound card has no number to disagree with, and ~90% of cards are unbound.
+  const boundRevisionNumber = target?.type === "issue_document" ? target.revisionNumber ?? null : null;
+  if (boundRevisionNumber) {
+    for (const match of cardText.matchAll(REVISION_NUMBER_GLOBAL_RE)) {
+      const namedRevisionNumber = Number(match[1]);
+      if (!Number.isSafeInteger(namedRevisionNumber) || namedRevisionNumber === boundRevisionNumber) continue;
+      throw unprocessable(
+        `request_confirmation names revision ${namedRevisionNumber} but is bound to revision `
+        + `${boundRevisionNumber} of the "${(target as { key: string }).key}" document; `
+        + "make the card text and payload.target agree",
+      );
+    }
+  }
+
+  const unboundDocumentKeys = issueDocs
+    .map((doc) => doc.key)
+    .filter((key) => !(target?.type === "issue_document" && target.key === key))
+    .sort();
+
+  return { target, unboundDocumentKeys };
+}
+
+/**
+ * `target` (when the server derived it) and `unboundDocumentKeys` are stamped by the
+ * server after the caller's payload is parsed, so a replayed create with the same
+ * idempotencyKey must not read as a different request just because the stored row carries
+ * them and the incoming one does not.
+ */
+function withoutServerStampedPayloadFields(rowPayload: unknown, inputPayload: unknown) {
+  const isRecord = (value: unknown): value is Record<string, unknown> =>
+    typeof value === "object" && value !== null && !Array.isArray(value);
+  if (!isRecord(rowPayload) || !isRecord(inputPayload)) return { row: rowPayload, input: inputPayload };
+  const row = { ...rowPayload };
+  const input = { ...inputPayload };
+  delete row.unboundDocumentKeys;
+  delete input.unboundDocumentKeys;
+  if (input.target === undefined || input.target === null) {
+    delete row.target;
+    delete input.target;
+  }
+  return { row, input };
+}
+
 async function expireStaleRequestConfirmationTarget(db: Db | any, args: {
   row: IssueThreadInteractionRow;
   actor: InteractionActor;
@@ -957,7 +1146,7 @@ export function issueThreadInteractionService(db: Db) {
       input: CreateIssueThreadInteraction,
       actor: InteractionActor,
     ) => {
-      const data = normalizeCreateInteractionInput(createIssueThreadInteractionSchema.parse(input));
+      let data = normalizeCreateInteractionInput(createIssueThreadInteractionSchema.parse(input));
 
       if (data.idempotencyKey) {
         const existing = await getIdempotentInteraction({
@@ -1003,11 +1192,27 @@ export function issueThreadInteractionService(db: Db) {
       }
 
       if (data.kind === "request_confirmation" || data.kind === "request_checkbox_confirmation") {
+        const binding = await resolveRequestConfirmationBinding(db, {
+          companyId: issue.companyId,
+          issueId: issue.id,
+          payload: data.payload,
+          idempotencyKey: data.idempotencyKey ?? null,
+          title: data.title ?? null,
+        });
         await assertRequestConfirmationTargetIsCurrent(db, {
           companyId: issue.companyId,
           issueId: issue.id,
-          target: data.payload.target ?? null,
+          target: binding.target,
         });
+        const stamped = {
+          ...(binding.target ? { target: binding.target } : {}),
+          ...(binding.unboundDocumentKeys.length > 0
+            ? { unboundDocumentKeys: binding.unboundDocumentKeys }
+            : {}),
+        };
+        data = data.kind === "request_confirmation"
+          ? { ...data, payload: { ...data.payload, ...stamped } }
+          : { ...data, payload: { ...data.payload, ...stamped } };
       }
 
       let created: IssueThreadInteractionRow;

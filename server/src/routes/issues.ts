@@ -5558,6 +5558,32 @@ export function issueRoutes(
     res.json(revisions);
   });
 
+  router.get("/issues/:id/documents/:key/revisions/:revisionId", async (req, res) => {
+    const id = req.params.id as string;
+    const issue = await svc.getById(id);
+    if (!issue) {
+      res.status(404).json({ error: "Issue not found" });
+      return;
+    }
+    assertCompanyAccess(req, issue.companyId);
+    const keyParsed = issueDocumentKeySchema.safeParse(String(req.params.key ?? "").trim().toLowerCase());
+    if (!keyParsed.success) {
+      res.status(400).json({ error: "Invalid document key", details: keyParsed.error.issues });
+      return;
+    }
+    const revisionId = String(req.params.revisionId ?? "").trim();
+    if (!z.string().uuid().safeParse(revisionId).success) {
+      res.status(400).json({ error: "Invalid revisionId" });
+      return;
+    }
+    const revision = await documentsSvc.getIssueDocumentRevision(issue.id, keyParsed.data, revisionId);
+    if (!revision) {
+      res.status(404).json({ error: "Revision not found" });
+      return;
+    }
+    res.json(revision);
+  });
+
   router.post(
     "/issues/:id/documents/:key/revisions/:revisionId/restore",
     validate(restoreIssueDocumentRevisionSchema),

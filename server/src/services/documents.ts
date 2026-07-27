@@ -194,6 +194,38 @@ export function documentService(db: Db) {
         .orderBy(desc(documentRevisions.revisionNumber));
     },
 
+    // Audit path for "what exactly did this confirmation card authorize?". The revision
+    // list already carries every body, but the natural per-revision URL used to 404, so
+    // anyone reconstructing a superseded revision concluded it was unreadable.
+    getIssueDocumentRevision: async (issueId: string, rawKey: string, revisionId: string) => {
+      const key = normalizeDocumentKey(rawKey);
+      return db
+        .select({
+          id: documentRevisions.id,
+          companyId: documentRevisions.companyId,
+          documentId: documentRevisions.documentId,
+          issueId: issueDocuments.issueId,
+          key: issueDocuments.key,
+          revisionNumber: documentRevisions.revisionNumber,
+          title: documentRevisions.title,
+          format: documentRevisions.format,
+          body: documentRevisions.body,
+          changeSummary: documentRevisions.changeSummary,
+          createdByAgentId: documentRevisions.createdByAgentId,
+          createdByUserId: documentRevisions.createdByUserId,
+          createdAt: documentRevisions.createdAt,
+        })
+        .from(issueDocuments)
+        .innerJoin(documents, eq(issueDocuments.documentId, documents.id))
+        .innerJoin(documentRevisions, eq(documentRevisions.documentId, documents.id))
+        .where(and(
+          eq(issueDocuments.issueId, issueId),
+          eq(issueDocuments.key, key),
+          eq(documentRevisions.id, revisionId),
+        ))
+        .then((rows) => rows[0] ?? null);
+    },
+
     upsertIssueDocument: async (input: {
       issueId: string;
       key: string;

@@ -5,6 +5,7 @@ import {
   isClaudeTransientUpstreamError,
   isClaudePoisonedPreviousMessageIdError,
   isClaudeRefusalResult,
+  isClaudeCompletedDirtyResult,
   isClaudeUnknownSessionError,
   isClaudeImageProcessingError,
 } from "./parse.js";
@@ -326,5 +327,64 @@ describe("extractClaudeRetryNotBefore", () => {
     expect(
       extractClaudeRetryNotBefore({ errorMessage: "Overloaded. Try again later." }, new Date()),
     ).toBeNull();
+  });
+});
+
+describe("isClaudeCompletedDirtyResult (SYN-2891)", () => {
+  // The real shape measured in heartbeat_runs: SIGTERM (143) after a complete,
+  // well-formed heartbeat summary. 449 runs in the 30 days to 2026-07-27.
+  const completedThenKilled = {
+    subtype: "success",
+    is_error: false,
+    result: "Done for this heartbeat. Summary:\n## What I did\nOpened PR #552...",
+  };
+
+  it("classifies a successful result event followed by a teardown SIGTERM as completed-dirty", () => {
+    expect(isClaudeCompletedDirtyResult(completedThenKilled, 143)).toBe(true);
+  });
+
+  it("classifies an ENOSPC-style non-zero exit after a successful result as completed-dirty", () => {
+    expect(isClaudeCompletedDirtyResult(completedThenKilled, 1)).toBe(true);
+  });
+
+  // THE REGRESSION GUARD. These are genuine failures whose `subtype` is stale:
+  // 2793 of the 3249 runs carrying `subtype=success` also carry is_error=true.
+  // Keying off subtype alone would report session-limit exhaustion as success.
+  it("does NOT rescue a session-limit failure that also reports subtype=success", () => {
+    expect(
+      isClaudeCompletedDirtyResult(
+        {
+          subtype: "success",
+          is_error: true,
+          result: "You've hit your session limit \u00b7 resets 10:30pm (America/Denver)",
+        },
+        1,
+      ),
+    ).toBe(false);
+  });
+
+  it("does NOT rescue an unparseable tool call that also reports subtype=success", () => {
+    expect(
+      isClaudeCompletedDirtyResult(
+        { subtype: "success", is_error: true, result: "The model's tool call could not be parsed (retry also failed)." },
+        143,
+      ),
+    ).toBe(false);
+  });
+
+  it("treats an absent is_error as not-asserted rather than false", () => {
+    expect(isClaudeCompletedDirtyResult({ subtype: "success" }, 1)).toBe(false);
+  });
+
+  it("leaves a clean exit alone so ordinary successes are untouched", () => {
+    expect(isClaudeCompletedDirtyResult(completedThenKilled, 0)).toBe(false);
+  });
+
+  it("does not rescue a non-success subtype", () => {
+    expect(isClaudeCompletedDirtyResult({ subtype: "error_max_turns", is_error: false }, 143)).toBe(false);
+  });
+
+  it("handles a missing result event", () => {
+    expect(isClaudeCompletedDirtyResult(null, 143)).toBe(false);
   });
 });

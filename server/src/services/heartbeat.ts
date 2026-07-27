@@ -12084,6 +12084,16 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
         outcome = "timed_out";
       } else if ((adapterResult.exitCode ?? 0) === 0 && !adapterResult.errorMessage) {
         outcome = "succeeded";
+      } else if (
+        // SYN-2891: this site re-derives failure from the exit code
+        // INDEPENDENTLY of the adapter, so clearing `errorMessage` upstream is
+        // not sufficient on its own. A completed-dirty run (result event
+        // reported success, process then exited non-zero at teardown) already
+        // did its work; recording it failed here is what fires the retry.
+        !adapterResult.errorMessage &&
+        parseObject(adapterResult.resultJson).stopReason === "completed_dirty_exit"
+      ) {
+        outcome = "succeeded";
       } else {
         outcome = "failed";
       }

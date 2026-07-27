@@ -2,6 +2,7 @@ import type { UsageSummary } from "@paperclipai/adapter-utils";
 import {
   asString,
   asNumber,
+  asBoolean,
   parseObject,
   parseJson,
 } from "@paperclipai/adapter-utils/server-utils";
@@ -146,6 +147,34 @@ export function detectClaudeLoginRequired(input: {
     requiresLogin,
     loginUrl: extractClaudeLoginUrl([input.stdout, input.stderr].join("\n")),
   };
+}
+
+/**
+ * True when the CLI reported a completed heartbeat (`subtype: "success"` with
+ * `is_error: false`) but the process then exited non-zero — a teardown SIGKILL/
+ * SIGTERM, an ENOSPC writing the task-output file, an OOM during flush.
+ *
+ * The work is already done at that point, so recording the run as failed makes
+ * the recovery layer redo it. On shared state (PRs, issue comments, on-chain
+ * calls) redoing is not free. See SYN-2891.
+ *
+ * The `is_error` half is load-bearing and must not be dropped: over the 30 days
+ * to 2026-07-27, 3249 failed runs carried `subtype=success`, but 2793 of them
+ * ALSO carried `is_error: true` — "You've hit your session limit", "The model's
+ * tool call could not be parsed". Those are genuine failures whose `subtype` is
+ * simply stale, and they must stay failed. Keying off `subtype` alone would
+ * silently reclassify session-limit exhaustion as success.
+ */
+export function isClaudeCompletedDirtyResult(
+  parsed: Record<string, unknown> | null | undefined,
+  exitCode: number | null | undefined,
+): boolean {
+  if (!parsed) return false;
+  if ((exitCode ?? 0) === 0) return false;
+  if (asString(parsed.subtype, "").trim().toLowerCase() !== "success") return false;
+  // Absent `is_error` is NOT treated as false: a result event that omits it has
+  // not asserted success, and we only want the unambiguous shape here.
+  return asBoolean(parsed.is_error, true) === false;
 }
 
 export function describeClaudeFailure(parsed: Record<string, unknown>): string | null {

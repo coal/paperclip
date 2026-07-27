@@ -49,6 +49,7 @@ import {
   describeClaudeFailure,
   detectClaudeLoginRequired,
   extractClaudeRetryNotBefore,
+  isClaudeCompletedDirtyResult,
   isClaudeMaxTurnsResult,
   isClaudeRefusalResult,
   isClaudeTransientUpstreamError,
@@ -907,7 +908,14 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
     // successful run to Paperclip and the heartbeat stalls silently. See RY-604.
     const claudeRefusal = isClaudeRefusalResult(parsed);
     const parsedIsError = asBoolean(parsed.is_error, false);
-    const failed = (proc.exitCode ?? 0) !== 0 || parsedIsError;
+    // A run whose result event reported `subtype: "success"` with
+    // `is_error: false` completed its heartbeat; a non-zero exit after that
+    // point is a teardown artifact (SIGTERM, ENOSPC on the task-output file,
+    // OOM during flush). Recording it as failed makes the recovery layer redo
+    // work that already landed. Surfaced via `stopReason` below, but never
+    // retried. See SYN-2891 / isClaudeCompletedDirtyResult.
+    const completedDirty = isClaudeCompletedDirtyResult(parsed, proc.exitCode);
+    const failed = !completedDirty && ((proc.exitCode ?? 0) !== 0 || parsedIsError);
     // Validate-before-persist guard: never persist a sessionId whose transcript
     // is known-poisoned. The Claude CLI keeps an on-disk JSONL keyed by the
     // session id; if the last entry contains a non-`msg_`-prefixed
@@ -970,6 +978,11 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
       ...(failed && clearSessionForMaxTurns ? { stopReason: "max_turns_exhausted" } : {}),
       ...(failed && poisonedPreviousMessageId ? { stopReason: "claude_poisoned_previous_message_id" } : {}),
       ...(claudeRefusal ? { stopReason: "refusal", errorFamily: "model_refusal" } : {}),
+      // Observability for the completed-dirty case: the run succeeded, but the
+      // process did not exit cleanly and that is worth being able to count.
+      ...(completedDirty
+        ? { stopReason: "completed_dirty_exit", dirtyExitCode: proc.exitCode ?? null, dirtyExitSignal: proc.signal ?? null }
+        : {}),
       ...(transientUpstream ? { errorFamily: "transient_upstream" } : {}),
       ...(transientRetryNotBefore ? { retryNotBefore: transientRetryNotBefore.toISOString() } : {}),
       ...(transientRetryNotBefore ? { transientRetryNotBefore: transientRetryNotBefore.toISOString() } : {}),

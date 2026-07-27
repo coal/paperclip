@@ -1,4 +1,5 @@
 import fs from "node:fs/promises";
+import os from "node:os";
 import path from "node:path";
 import { execFile as execFileCallback } from "node:child_process";
 import { promisify } from "node:util";
@@ -173,7 +174,8 @@ import {
 import { recoveryService } from "./recovery/service.js";
 import { productivityReviewService } from "./productivity-review.js";
 import { taskWatchdogService } from "./task-watchdogs.js";
-import { withAgentStartLock } from "./agent-start-lock.js";
+import { withAgentStartLock, withFleetStartLock } from "./agent-start-lock.js";
+import { isDispatchReady } from "./dispatch-readiness.js";
 import {
   evaluateAgentInvokability,
   evaluateAgentInvokabilityFromDb,
@@ -4905,6 +4907,128 @@ export function resolveHeartbeatSchedulingSuppression(
   return { suppressed: false, reason: null };
 }
 
+/**
+ * SYN-2788 cause 2 — the fleet-wide concurrency ceiling.
+ *
+ * `maxConcurrentRuns` is a PER-AGENT policy, so host concurrency has always
+ * been the unbounded sum of every agent's independent allowance. On 2026-07-27
+ * that sum was 172 concurrent runs on a 10-core box; the host reached load
+ * 165.84 and took two kernel watchdog panics. A per-agent cap is a fair-share
+ * limit; it is not admission control, because nothing reads the size of the
+ * machine.
+ *
+ * This ceiling is a TAIL BOUND, not a throttle. Sized from the host: one run
+ * per core. Measured on this fleet 2026-07-27T04:15Z — 7 concurrent runs held
+ * load at 14.1 on 10 cores, i.e. ~2.0 load per run once `cargo` fan-out is
+ * capped (SYN-2865). A ceiling of `ncpu` therefore projects to a steady-state
+ * load of ~2x ncpu, the highest level this host has sustained without a panic,
+ * while sitting above today's actual concurrency so it binds the tail rather
+ * than throttling the present.
+ *
+ * `PAPERCLIP_MAX_CONCURRENT_RUNS_FLEET` overrides it. A value <= 0 DISABLES the
+ * ceiling (explicit opt-out, restoring pre-SYN-2788 behaviour); an
+ * unparseable value falls back to the host-derived default rather than
+ * silently disabling the bound.
+ */
+export const FLEET_CONCURRENCY_CEILING_MIN = 2;
+export const FLEET_CONCURRENCY_CEILING_MAX = 64;
+
+export function resolveFleetConcurrencyCeiling(
+  env: Record<string, string | undefined> = process.env,
+  cpuCount: number = osCpuCount(),
+): number | null {
+  const raw = env.PAPERCLIP_MAX_CONCURRENT_RUNS_FLEET;
+  if (typeof raw === "string" && raw.trim().length > 0) {
+    const parsed = Number(raw.trim());
+    if (Number.isFinite(parsed) && Number.isInteger(parsed)) {
+      if (parsed <= 0) return null;
+      return Math.min(FLEET_CONCURRENCY_CEILING_MAX, parsed);
+    }
+    logger.warn(
+      { value: raw },
+      "PAPERCLIP_MAX_CONCURRENT_RUNS_FLEET is not an integer; falling back to the host-derived ceiling",
+    );
+  }
+  const cores = Number.isFinite(cpuCount) && cpuCount > 0 ? Math.floor(cpuCount) : FLEET_CONCURRENCY_CEILING_MIN;
+  return Math.max(FLEET_CONCURRENCY_CEILING_MIN, Math.min(FLEET_CONCURRENCY_CEILING_MAX, cores));
+}
+
+function osCpuCount(): number {
+  try {
+    return os.availableParallelism?.() ?? os.cpus().length;
+  } catch {
+    return FLEET_CONCURRENCY_CEILING_MIN;
+  }
+}
+
+/**
+ * SYN-2788 — anti-starvation aging term for the per-agent queue comparator.
+ *
+ * The comparator re-sorts an agent's whole queue on every admission, and has no
+ * aging term, so a normal-priority run is preempted by every higher-ranked
+ * arrival forever. Kael's queue measured 163 deep with the oldest entry 29.4h
+ * old and never started. A fleet ceiling WITHOUT this term makes that strictly
+ * worse — the queue drains slower, not fairer — so the two must land together.
+ *
+ * Runs whose dependencies are not ready (rank 3) are deliberately excluded:
+ * promoting one only walks it into `claimQueuedRun`'s blocked-dependency
+ * cancellation sooner.
+ */
+export const QUEUE_AGING_PROMOTION_MS_DEFAULT = 2 * 60 * 60 * 1000;
+
+export function resolveQueueAgingPromotionMs(
+  env: Record<string, string | undefined> = process.env,
+): number | null {
+  const raw = env.PAPERCLIP_QUEUE_AGING_PROMOTION_MS;
+  if (typeof raw === "string" && raw.trim().length > 0) {
+    const parsed = Number(raw.trim());
+    if (Number.isFinite(parsed) && Number.isInteger(parsed)) {
+      if (parsed <= 0) return null;
+      return parsed;
+    }
+    logger.warn(
+      { value: raw },
+      "PAPERCLIP_QUEUE_AGING_PROMOTION_MS is not an integer; falling back to the default aging window",
+    );
+  }
+  return QUEUE_AGING_PROMOTION_MS_DEFAULT;
+}
+
+/** Rank assigned to a queued run whose issue still has unresolved blockers. */
+export const DEPENDENCY_NOT_READY_RANK = 3;
+
+export interface QueuedRunAdmissionDescriptor {
+  /** 0 = issue in_progress, 1 = ready, 2 = no issue, 3 = dependency not ready. */
+  rank: number;
+  priorityRank: number;
+  createdAtMs: number;
+}
+
+/**
+ * SYN-2788 — the per-agent queue comparator, with the aging term in front of
+ * rank. Anything that has waited past the aging window outranks everything
+ * younger, so no run can be preempted indefinitely; ties inside the starved set
+ * fall back to the original rank/priority/FIFO ordering, so urgent work still
+ * preempts within it.
+ */
+export function compareQueuedRunsForAdmission(
+  left: QueuedRunAdmissionDescriptor,
+  right: QueuedRunAdmissionDescriptor,
+  options: { nowMs: number; agingPromotionMs: number | null },
+): number {
+  const isStarved = (descriptor: QueuedRunAdmissionDescriptor) =>
+    options.agingPromotionMs !== null &&
+    descriptor.rank !== DEPENDENCY_NOT_READY_RANK &&
+    options.nowMs - descriptor.createdAtMs >= options.agingPromotionMs;
+
+  const leftStarved = isStarved(left);
+  const rightStarved = isStarved(right);
+  if (leftStarved !== rightStarved) return leftStarved ? -1 : 1;
+  if (left.rank !== right.rank) return left.rank - right.rank;
+  if (left.priorityRank !== right.priorityRank) return left.priorityRank - right.priorityRank;
+  return left.createdAtMs - right.createdAtMs;
+}
+
 export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) {
   const instanceSettings = instanceSettingsService(db);
   const getCurrentUserRedactionOptions = async () => ({
@@ -8991,6 +9115,20 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
     return Number(count ?? 0);
   }
 
+  /**
+   * SYN-2788 cause 2 — deliberately NOT scoped to a company. The resource being
+   * protected is the host's CPU, and every company on this runtime spawns agent
+   * processes onto the same one. A company-scoped count would reproduce the
+   * per-agent bug one level up.
+   */
+  async function countRunningRunsForFleet() {
+    const [{ count }] = await db
+      .select({ count: sql<number>`count(*)` })
+      .from(heartbeatRuns)
+      .where(eq(heartbeatRuns.status, "running"));
+    return Number(count ?? 0);
+  }
+
   async function claimQueuedRun(run: typeof heartbeatRuns.$inferSelect, companyAgents?: AgentOrgRow[]) {
     if (run.status !== "queued") return run;
     const agent = await getAgent(run.agentId);
@@ -9950,6 +10088,13 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
 
   async function startNextQueuedRunForAgent(agentId: string) {
     if (getSchedulingSuppression().suppressed) return [];
+    // SYN-2788 cause 1: never spawn an agent against an API that is not
+    // accepting connections yet. The queued rows are untouched, so startup
+    // recovery's own resume — re-fired from the listen callback — picks them up.
+    if (!isDispatchReady()) {
+      logger.info({ agentId }, "dispatch deferred: HTTP listener is not bound yet");
+      return [];
+    }
 
     return withAgentStartLock(agentId, async () => {
       const agent = await getAgent(agentId);
@@ -9963,8 +10108,8 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
       }
       const policy = parseHeartbeatPolicy(agent);
       const runningCount = await countRunningRunsForAgent(agentId);
-      const availableSlots = Math.max(0, policy.maxConcurrentRuns - runningCount);
-      if (availableSlots <= 0) return [];
+      const agentSlots = Math.max(0, policy.maxConcurrentRuns - runningCount);
+      if (agentSlots <= 0) return [];
 
       const queuedRuns = await db
         .select()
@@ -9993,38 +10138,69 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
         );
       const issueById = new Map(issueRows.map((row) => [row.id, row]));
       const companyAgents = await listCompanyAgentOrgRows(agent.companyId);
-      const prioritizedRuns = [...queuedRuns].sort((left, right) => {
-        const leftIssueId = readNonEmptyString(parseObject(left.contextSnapshot).issueId);
-        const rightIssueId = readNonEmptyString(parseObject(right.contextSnapshot).issueId);
-        const leftReadiness = leftIssueId ? dependencyReadiness.get(leftIssueId) : null;
-        const rightReadiness = rightIssueId ? dependencyReadiness.get(rightIssueId) : null;
-        const leftReady = leftIssueId ? (leftReadiness?.isDependencyReady ?? true) : true;
-        const rightReady = rightIssueId ? (rightReadiness?.isDependencyReady ?? true) : true;
-        const leftIssue = leftIssueId ? issueById.get(leftIssueId) : null;
-        const rightIssue = rightIssueId ? issueById.get(rightIssueId) : null;
-        const leftRank = leftIssueId ? (leftReady ? (leftIssue?.status === "in_progress" ? 0 : 1) : 3) : 2;
-        const rightRank = rightIssueId ? (rightReady ? (rightIssue?.status === "in_progress" ? 0 : 1) : 3) : 2;
-        if (leftRank !== rightRank) return leftRank - rightRank;
-        const leftPriorityRank = issueRunPriorityRank(leftIssue?.priority);
-        const rightPriorityRank = issueRunPriorityRank(rightIssue?.priority);
-        if (leftPriorityRank !== rightPriorityRank) return leftPriorityRank - rightPriorityRank;
-        return left.createdAt.getTime() - right.createdAt.getTime();
+      const describeQueuedRun = (run: typeof heartbeatRuns.$inferSelect): QueuedRunAdmissionDescriptor => {
+        const issueId = readNonEmptyString(parseObject(run.contextSnapshot).issueId);
+        const readiness = issueId ? dependencyReadiness.get(issueId) : null;
+        const ready = issueId ? (readiness?.isDependencyReady ?? true) : true;
+        const issue = issueId ? issueById.get(issueId) : null;
+        const rank = issueId
+          ? ready
+            ? issue?.status === "in_progress"
+              ? 0
+              : 1
+            : DEPENDENCY_NOT_READY_RANK
+          : 2;
+        return {
+          rank,
+          priorityRank: issueRunPriorityRank(issue?.priority),
+          createdAtMs: run.createdAt.getTime(),
+        };
+      };
+      const admissionNowMs = Date.now();
+      const agingPromotionMs = resolveQueueAgingPromotionMs(runtimeEnv);
+      const descriptorByRunId = new Map(queuedRuns.map((run) => [run.id, describeQueuedRun(run)]));
+      const prioritizedRuns = [...queuedRuns].sort((left, right) =>
+        compareQueuedRunsForAdmission(descriptorByRunId.get(left.id)!, descriptorByRunId.get(right.id)!, {
+          nowMs: admissionNowMs,
+          agingPromotionMs,
+        }),
+      );
+
+      // SYN-2788 cause 2: the fleet ceiling is checked and consumed under a
+      // process-wide lock, because `withAgentStartLock` only serialises an agent
+      // against itself. `claimQueuedRun` flips the row to `running`
+      // synchronously, so a later holder of this lock observes earlier claims.
+      return withFleetStartLock(async () => {
+        const fleetCeiling = resolveFleetConcurrencyCeiling(runtimeEnv);
+        let availableSlots = agentSlots;
+        if (fleetCeiling !== null) {
+          const fleetRunning = await countRunningRunsForFleet();
+          const fleetSlots = Math.max(0, fleetCeiling - fleetRunning);
+          if (fleetSlots <= 0) {
+            logger.info(
+              { agentId, fleetRunning, fleetCeiling, queuedForAgent: queuedRuns.length },
+              "dispatch deferred: fleet concurrency ceiling reached",
+            );
+            return [];
+          }
+          availableSlots = Math.min(agentSlots, fleetSlots);
+        }
+
+        const claimedRuns: Array<typeof heartbeatRuns.$inferSelect> = [];
+        for (const queuedRun of prioritizedRuns) {
+          if (claimedRuns.length >= availableSlots) break;
+          const claimed = await claimQueuedRun(queuedRun, companyAgents);
+          if (claimed) claimedRuns.push(claimed);
+        }
+        if (claimedRuns.length === 0) return [];
+
+        for (const claimedRun of claimedRuns) {
+          void executeRun(claimedRun.id).catch((err) => {
+            logger.error({ err, runId: claimedRun.id }, "queued heartbeat execution failed");
+          });
+        }
+        return claimedRuns;
       });
-
-      const claimedRuns: Array<typeof heartbeatRuns.$inferSelect> = [];
-      for (const queuedRun of prioritizedRuns) {
-        if (claimedRuns.length >= availableSlots) break;
-        const claimed = await claimQueuedRun(queuedRun, companyAgents);
-        if (claimed) claimedRuns.push(claimed);
-      }
-      if (claimedRuns.length === 0) return [];
-
-      for (const claimedRun of claimedRuns) {
-        void executeRun(claimedRun.id).catch((err) => {
-          logger.error({ err, runId: claimedRun.id }, "queued heartbeat execution failed");
-        });
-      }
-      return claimedRuns;
     });
   }
 

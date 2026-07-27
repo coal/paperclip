@@ -52,6 +52,7 @@ import {
   parseAdapterRegistryEnv,
   reconcileAdapterAvailability,
 } from "./services/adapter-registry-bootstrap.js";
+import { armDispatchReadiness, markDispatchReady } from "./services/dispatch-readiness.js";
 import { createFeedbackTraceShareClientFromConfig } from "./services/feedback-share-client.js";
 import { buildRuntimeApiCandidateUrls, choosePrimaryRuntimeApiUrl } from "./runtime-api.js";
 import { createPluginWorkerManager } from "./services/plugin-worker-manager.js";
@@ -801,8 +802,18 @@ export async function startServer(): Promise<StartedServer> {
     throw err;
   }
 
+  // SYN-2788 cause 1: from here until the `server.listen` callback fires, agent
+  // runs must not be dispatched — startup recovery below runs BEFORE the socket
+  // is accepting, and a run spawned into that window talks to a refused port for
+  // its whole lifetime. Reaping/reconciling before listen is fine; spawning is
+  // not. Armed unconditionally so the gate state does not depend on the
+  // scheduler flag.
+  armDispatchReadiness();
+  let heartbeatForListen: ReturnType<typeof heartbeatService> | null = null;
+
   if (config.heartbeatSchedulerEnabled) {
     const heartbeat = heartbeatService(db as any, { pluginWorkerManager });
+    heartbeatForListen = heartbeat;
     const environmentCustomImages = environmentCustomImageService(db as any, { pluginWorkerManager });
     const routines = routineService(db as any, { pluginWorkerManager });
     const heartbeatSchedulingSuppression = resolveHeartbeatSchedulingSuppression();
@@ -1043,6 +1054,19 @@ export async function startServer(): Promise<StartedServer> {
     server.listen(listenPort, config.host, () => {
       server.off("error", onError);
       logger.info(`Server listening on ${config.host}:${listenPort}`);
+
+      // SYN-2788 cause 1: the socket is accepting, so dispatch may start. Kick
+      // the queue immediately — startup recovery's own resume ran while the gate
+      // was closed and deliberately claimed nothing, so without this the queue
+      // would idle until the next scheduler tick.
+      markDispatchReady();
+      if (heartbeatForListen && !resolveHeartbeatSchedulingSuppression().suppressed) {
+        void heartbeatForListen
+          .resumeQueuedRuns()
+          .catch((err: unknown) => {
+            logger.error({ err }, "post-listen queued-run resume failed");
+          });
+      }
       if (process.env.PAPERCLIP_OPEN_ON_LISTEN === "true") {
         const openHost = config.host === "0.0.0.0" || config.host === "::" ? "127.0.0.1" : config.host;
         const url = `http://${openHost}:${listenPort}`;

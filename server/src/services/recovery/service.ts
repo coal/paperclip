@@ -54,6 +54,12 @@ import {
   type SuccessfulRunHandoffNotice,
 } from "./successful-run-handoff.js";
 import {
+  RECONCILE_RELEASE_COOLDOWN_MS,
+  RELEASE_ACTIVITY_ACTIONS,
+  buildOrphanBlockerComment,
+  shouldDeferReconcileForRecentRelease,
+} from "./unassigned-blocker-reconcile.js";
+import {
   RECOVERY_ORIGIN_KINDS,
   buildIssueGraphLivenessLeafKey,
   isStrandedIssueRecoveryOriginKind,
@@ -847,12 +853,47 @@ export function recoveryService(db: Db, deps: { enqueueWakeup: RecoveryWakeup })
 
     let assigned = 0;
     let skipped = 0;
+    let releaseCooldownDeferred = 0;
     const issueIds: string[] = [];
     const seen = new Set<string>();
+
+    // SYN-2774: an ORPHANED blocker and a DELIBERATELY RELEASED one are
+    // indistinguishable in the issues row. The discriminator is the release
+    // activity row, so look it up once for the whole candidate set rather than
+    // per candidate.
+    const candidateIds = [...new Set(candidates.map((candidate) => candidate.id))];
+    const releasedAtByIssueId = new Map<string, Date>();
+    if (candidateIds.length > 0) {
+      const cooldownSince = new Date(Date.now() - RECONCILE_RELEASE_COOLDOWN_MS);
+      const recentReleases = await db
+        .select({ entityId: activityLog.entityId, createdAt: activityLog.createdAt })
+        .from(activityLog)
+        .where(
+          and(
+            eq(activityLog.entityType, "issue"),
+            inArray(activityLog.entityId, candidateIds),
+            inArray(activityLog.action, [...RELEASE_ACTIVITY_ACTIONS]),
+            gte(activityLog.createdAt, cooldownSince),
+          ),
+        );
+      for (const row of recentReleases) {
+        const previous = releasedAtByIssueId.get(row.entityId);
+        if (!previous || row.createdAt > previous) releasedAtByIssueId.set(row.entityId, row.createdAt);
+      }
+    }
 
     for (const candidate of candidates) {
       if (seen.has(candidate.id)) continue;
       seen.add(candidate.id);
+
+      if (shouldDeferReconcileForRecentRelease(releasedAtByIssueId.get(candidate.id) ?? null)) {
+        // Deliberate release inside the cooldown: stand down. The sweep resumes
+        // once the window lapses, so a released-then-abandoned blocker is still
+        // recovered rather than stalling its dependents forever.
+        releaseCooldownDeferred += 1;
+        skipped += 1;
+        continue;
+      }
 
       const creatorAgentId = candidate.createdByAgentId;
       if (!creatorAgentId) {
@@ -878,14 +919,7 @@ export function recoveryService(db: Db, deps: { enqueueWakeup: RecoveryWakeup })
 
       await issuesSvc.addComment(
         candidate.id,
-        [
-          "## Assigned Orphan Blocker",
-          "",
-          `Paperclip found this issue is blocking ${blockingLinks} but had no assignee, so no heartbeat could pick it up.`,
-          "",
-          "- Assigned it back to the agent that created the blocker.",
-          "- Next action: resolve this blocker or reassign it to the right owner.",
-        ].join("\n"),
+        buildOrphanBlockerComment({ blockingLinks }),
         {},
       );
 
@@ -931,7 +965,14 @@ export function recoveryService(db: Db, deps: { enqueueWakeup: RecoveryWakeup })
       }
     }
 
-    return { assigned, skipped, issueIds };
+    if (releaseCooldownDeferred > 0) {
+      logger.info(
+        { releaseCooldownDeferred, cooldownMs: RECONCILE_RELEASE_COOLDOWN_MS },
+        "orphan blocker reconcile deferred for deliberately released issues",
+      );
+    }
+
+    return { assigned, skipped, issueIds, releaseCooldownDeferred };
   }
 
   async function getCompanyIssuePrefix(companyId: string) {

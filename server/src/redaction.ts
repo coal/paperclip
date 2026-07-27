@@ -1,4 +1,4 @@
-import { redactCommandText } from "@paperclipai/adapter-utils";
+import { COMMAND_SECRET_HINTS, redactCommandText } from "@paperclipai/adapter-utils";
 
 const SECRET_FIELD_NAME_PATTERN =
   String.raw`[A-Za-z0-9_-]*(?:api[-_]?key|access[-_]?token|auth(?:_?token)?|token|authorization|bearer|secret|passwd|password|credential|jwt|private[-_]?key|cookie|connectionstring)[A-Za-z0-9_-]*`;
@@ -17,26 +17,12 @@ const ESCAPED_JSON_SECRET_FIELD_TEXT_RE = new RegExp(
   String.raw`((?:\\")?${SECRET_FIELD_NAME_PATTERN}(?:\\")?\s*:\s*(?:\\"))[^\\\r\n]+((?:\\"))`,
   "gi",
 );
-const SECRET_TEXT_HINTS = [
-  "api",
-  "key",
-  "token",
-  "auth",
-  "bearer",
-  "secret",
-  "pass",
-  "credential",
-  "jwt",
-  "private",
-  "cookie",
-  "connectionstring",
-  "sk-",
-  "ghp_",
-  "gho_",
-  "ghu_",
-  "ghs_",
-  "ghr_",
-] as const;
+// SYN-2884: this prefilter short-circuits `redactSensitiveText` entirely, so a
+// hint list narrower than the pattern table it guards silently disables the
+// table. It used to be a second hand-maintained copy; it now reuses the one in
+// `command-redaction.ts` so widening the vendor catalogue can never again leave
+// the prefilter behind.
+const SECRET_TEXT_HINTS = COMMAND_SECRET_HINTS;
 export const REDACTED_EVENT_VALUE = "***REDACTED***";
 
 function maybeContainsSecretText(input: string) {

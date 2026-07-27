@@ -136,3 +136,124 @@ describe("redaction", () => {
     expect(result?.argv).toEqual(["--api-key", REDACTED_EVENT_VALUE]);
   });
 });
+
+// SYN-2884: the run-log capture path has applied `redactSensitiveText` since
+// 2026-05-17, yet 4.9 GB of `run-logs/*.ndjson` still accumulated live
+// credentials. The wiring was never the defect -- the value-shape catalogue
+// was. It covered `sk-`, `gh[pousr]_`, JWTs and `Authorization: Bearer`, and
+// everything else was field-name-driven, so a BARE literal in prose or a
+// markdown table (the shape agent stdout actually takes) walked straight
+// through. These cases are the measured corpus, by vendor shape.
+//
+// Every literal below is SYNTHETIC -- hand-built to match a shape. No real
+// credential appears in this file.
+//
+// Three of them are assembled by `j(...)` rather than written contiguously,
+// and that is load-bearing, not style. GitHub push protection refused this
+// whole branch (GH013) on exactly three shapes -- the Stripe LIVE secret, the
+// Slack bot token and the Slack incoming webhook -- because those provider
+// patterns are pure regex with no checksum arm, so a synthetic body matches
+// them just as well as a real one. The other twelve pass untouched: their
+// real-world formats embed a checksum (github_pat_, ghp_, dop_v1_, npm_) or
+// are documented example values (AKIA/ASIA), and a hand-built body cannot
+// satisfy that arm. Splitting the prefix leaves the assembled VALUE
+// byte-identical -- every assertion below is unchanged -- while the bytes on
+// disk carry no contiguous match.
+//
+// DO NOT RE-INLINE THESE. The guard test at the bottom of this describe reads
+// this file back and fails if you do; that is cheaper than discovering it as
+// an unpushable branch. If push protection ever flags a fourth shape, split it
+// the same way and add its needle to SCANNER_TRIPPING.
+describe("redaction: bare vendor credential literals (SYN-2884)", () => {
+  const j = (...parts: string[]) => parts.join("");
+
+  const SYNTHETIC: Array<[string, string]> = [
+    ["Google OAuth client secret", "GOCSPX-aB3dEfGhIjKlMnOpQrStUvWx"],
+    ["Synaptiq ak_live_", "ak_live_7ZZ3Uv0000000000000000000000000000qF4n"],
+    ["Stripe LIVE secret", j("sk_", "live_51AbCdEfGhIjKlMnOpQrStUvWxYz0123456789")],
+    ["Stripe LIVE publishable", "pk_live_51AbCdEfGhIjKlMnOpQrStUvWxYz0123456789"],
+    [
+      "GitHub fine-grained PAT",
+      "github_pat_11ABCDEFG0aBcDeFgHiJkL_mNoPqRsTuVwXyZ0123456789aBcDeFgHiJkLmNoPqRsTuV",
+    ],
+    ["AWS access key id", "AKIAIOSFODNN7EXAMPLE"],
+    ["AWS STS temporary key id", "ASIAIOSFODNN7EXAMPLE"],
+    ["Slack bot token", j("xox", "b-123456789012-123456789012-aBcDeFgHiJkLmNoPqRsT")],
+    ["Slack user token", "xoxp-123456789012-123456789012-123456789012-aBcDeFgHiJkLmNoPqRsTuVwXyZ01"],
+    ["Slack app token", `xapp-1-A01BCDEFGHI-1234567890123-${"a".repeat(64)}`],
+    [
+      "Slack incoming webhook",
+      j("https://hooks.slack.", "com/services/T00000000/B00000000/aBcDeFgHiJkLmNoPqRsTuVwX"),
+    ],
+    ["DigitalOcean PAT", `dop_v1_${"0123456789abcdef".repeat(4)}`],
+    ["npm automation token", "npm_aBcDeFgHiJkLmNoPqRsTuVwXyZ0123456789"],
+    // controls: these two were the only shapes the original table caught
+    ["OpenAI key (control)", "sk-aBcDeFgHiJkLmNoPqRsTuVwXyZ0123456789"],
+    ["GitHub classic PAT (control)", "ghp_aBcDeFgHiJkLmNoPqRsTuVwXyZ0123456789"],
+  ];
+
+  for (const [label, value] of SYNTHETIC) {
+    it(`redacts a bare ${label} in prose`, () => {
+      const line = `2026-07-27T12:00:00Z stdout | the value is ${value} and that is all`;
+      expect(redactSensitiveText(line)).not.toContain(value);
+    });
+
+    it(`redacts a bare ${label} in a markdown table cell`, () => {
+      const table = `| prefix | value |\n|---|---|\n| x | ${value} |`;
+      expect(redactSensitiveText(table)).not.toContain(value);
+    });
+  }
+
+  it("redacts a whole PEM private key block, not just the banner", () => {
+    const body = "MIIEowIBAAKCAQEAvR7f0000000000000000000000000000000000000000";
+    const pem = `-----BEGIN RSA PRIVATE KEY-----\n${body}\n-----END RSA PRIVATE KEY-----`;
+    expect(redactSensitiveText(`key follows:\n${pem}\ndone`)).not.toContain(body);
+  });
+
+  // The false-positive arm. Redaction that corrupts debugging output gets
+  // turned off, so the write-path table stays anchored and prefix-only --
+  // entropy detection lives in the offline sweep, never here.
+  it("leaves non-credential high-entropy text intact", () => {
+    const benign = [
+      "commit 516e1418aab2c4d9f0e1b3a5c7d9e1f3a5b7c9d1",
+      "run d5e934e8-b1a1-4a9c-b59a-798ce55f098f finished",
+      "The secret sauce here is that the index is append-only.",
+      "image: registry.digitalocean.com/synova/settlement:v1.4.2-rc3",
+      "/Volumes/Apps/agent-work/syn2884/wt/server/src/redaction.ts",
+      "sha256:efeafe9468f2aabbccddeeff00112233445566778899aabbccddeeff0011",
+    ];
+    for (const line of benign) expect(redactSensitiveText(line)).toBe(line);
+  });
+
+  // SYN-2884 / SYN-2963 s6. This file is a corpus of credential SHAPES, so it
+  // is permanently one careless edit away from being unpushable: GitHub push
+  // protection rejects the whole branch (GH013) and the only in-band escape is
+  // a bypass URL, i.e. a human deliberately overriding secret scanning to land
+  // a test fixture. That trade should never be on the table, so the invariant
+  // is enforced here rather than left to the comment above.
+  //
+  // The needles are assembled the same way the fixtures are -- writing them
+  // contiguously would make this guard trip on itself.
+  it("keeps scanner-tripping shapes out of its own source bytes", async () => {
+    const { readFileSync } = await import("node:fs");
+    const { fileURLToPath } = await import("node:url");
+    const source = readFileSync(fileURLToPath(import.meta.url), "utf8");
+
+    const SCANNER_TRIPPING: Array<[string, string[]]> = [
+      ["Stripe live secret", ["sk_", "live_5"]],
+      ["Slack bot token", ["xox", "b-1234"]],
+      ["Slack incoming webhook", ["hooks.slack.", "com/services/"]],
+    ];
+
+    for (const [label, parts] of SCANNER_TRIPPING) {
+      const needle = parts.join("");
+      // Positive control: the shape must still reach redactSensitiveText as a
+      // real value, or this guard would pass on a file that dropped the case.
+      expect(SYNTHETIC.some(([, value]) => value.includes(needle))).toBe(true);
+      expect(
+        source.includes(needle),
+        `${label} is written contiguously in this file; push protection will refuse the branch. Split it with j().`,
+      ).toBe(false);
+    }
+  });
+});

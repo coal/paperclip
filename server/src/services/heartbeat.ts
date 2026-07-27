@@ -11622,6 +11622,16 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
 
       const currentUserRedactionOptions = await getCurrentUserRedactionOptions();
       const onLog = async (stream: "stdout" | "stderr", chunk: string) => {
+        // SYN-2884: credential redaction is NOT missing here -- it lives one
+        // level down, inside `compactRunLogChunk`, which calls
+        // `redactSensitiveText` (since 2026-05-17, d734bd43). Do not add a
+        // second call at this site: it is redundant work on a hot path.
+        // `redactCurrentUserText` below only masks the OS username and home
+        // directory. Everything downstream of `sanitizedChunk` -- the
+        // `heartbeat_runs` stdout/stderr excerpts, the on-disk `.ndjson`, and
+        // the live-log payload -- inherits whatever that one call catches, so
+        // the coverage question is the pattern table in
+        // `command-redaction.ts`, not the wiring here.
         const sanitizedChunk = compactRunLogChunk(
           redactCurrentUserText(chunk, currentUserRedactionOptions),
         );

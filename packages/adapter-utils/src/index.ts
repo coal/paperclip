@@ -57,6 +57,7 @@ export {
   redactTranscriptEntryPaths,
 } from "./log-redaction.js";
 export {
+  COMMAND_SECRET_HINTS,
   REDACTED_COMMAND_TEXT_VALUE,
   redactCommandText,
 } from "./command-redaction.js";

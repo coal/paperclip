@@ -5004,26 +5004,73 @@ export interface QueuedRunAdmissionDescriptor {
   createdAtMs: number;
 }
 
+/** Rank assigned to a run on a `critical` issue — the one lane aging never outranks. */
+export const CRITICAL_PRIORITY_RANK = 0;
+
 /**
- * SYN-2788 — the per-agent queue comparator, with the aging term in front of
- * rank. Anything that has waited past the aging window outranks everything
- * younger, so no run can be preempted indefinitely; ties inside the starved set
- * fall back to the original rank/priority/FIFO ordering, so urgent work still
- * preempts within it.
+ * SYN-2788 / SYN-2906 — how many aging windows a queued run has waited. This is
+ * the term SYN-2906 corrects: SYN-2788 shipped it as a *boolean*, which lifts a
+ * starved run above younger ones but does nothing to reorder the starved set
+ * among itself. Once mean queue wait exceeds the window, effectively every run
+ * is starved, the boolean ties for all of them, and ordering falls straight back
+ * through to priority — so the guard switches off exactly when the queue is deep
+ * enough for starvation to matter. Measured on the CTO queue 2026-07-27: 120 of
+ * 141 queued runs past the 2h window simultaneously, 0 `low` starts in 12h.
+ *
+ * Grading it makes waiting keep buying rank without bound, so the tail drains
+ * oldest-first instead of never.
+ */
+function queueAgingPromotionSteps(
+  descriptor: QueuedRunAdmissionDescriptor,
+  options: { nowMs: number; agingPromotionMs: number | null },
+): number {
+  if (options.agingPromotionMs === null) return 0;
+  // Deliberately excluded, per SYN-2788: promoting a dependency-blocked run only
+  // walks it into `claimQueuedRun`'s cancellation sooner.
+  if (descriptor.rank === DEPENDENCY_NOT_READY_RANK) return 0;
+  const waitedMs = Math.max(0, options.nowMs - descriptor.createdAtMs);
+  return Math.floor(waitedMs / options.agingPromotionMs);
+}
+
+/**
+ * SYN-2906 — the per-agent queue comparator. Ordering, in order:
+ *
+ *   1. dependency-not-ready runs sort last, always (unchanged from SYN-2788).
+ *   2. a genuinely `critical` run is never outranked by an aged one. Without
+ *      this lane an emergency filed now waits behind the whole aged backlog
+ *      (~10h at the observed service rate), which makes `critical` meaningless.
+ *      The cost is that a sustained flood of `critical` arrivals starves the
+ *      tail again — accepted, because that is *countable* (Ra's SYN-2854
+ *      priority-inflation ruling governs it) whereas tail starvation is not,
+ *      which is precisely why this defect survived unnoticed.
+ *   3. aging: more windows waited wins. Monotonic and unbounded, so the tail
+ *      drains oldest-first and no run can be preempted indefinitely.
+ *   4..6. inside one aging window: the original rank -> priority -> FIFO
+ *      ordering, so urgent work still preempts among its own age peers.
+ *
+ * With a shallow queue every run has waited 0 or 1 windows and this reduces
+ * exactly to the SYN-2788 behaviour. With aging disabled (`agingPromotionMs`
+ * null) it reduces exactly to the pre-SYN-2788 rank/priority/FIFO ordering.
  */
 export function compareQueuedRunsForAdmission(
   left: QueuedRunAdmissionDescriptor,
   right: QueuedRunAdmissionDescriptor,
   options: { nowMs: number; agingPromotionMs: number | null },
 ): number {
-  const isStarved = (descriptor: QueuedRunAdmissionDescriptor) =>
-    options.agingPromotionMs !== null &&
-    descriptor.rank !== DEPENDENCY_NOT_READY_RANK &&
-    options.nowMs - descriptor.createdAtMs >= options.agingPromotionMs;
+  const leftBlocked = left.rank === DEPENDENCY_NOT_READY_RANK;
+  const rightBlocked = right.rank === DEPENDENCY_NOT_READY_RANK;
+  if (leftBlocked !== rightBlocked) return leftBlocked ? 1 : -1;
 
-  const leftStarved = isStarved(left);
-  const rightStarved = isStarved(right);
-  if (leftStarved !== rightStarved) return leftStarved ? -1 : 1;
+  if (!leftBlocked) {
+    const leftCritical = left.priorityRank === CRITICAL_PRIORITY_RANK;
+    const rightCritical = right.priorityRank === CRITICAL_PRIORITY_RANK;
+    if (leftCritical !== rightCritical) return leftCritical ? -1 : 1;
+
+    const leftSteps = queueAgingPromotionSteps(left, options);
+    const rightSteps = queueAgingPromotionSteps(right, options);
+    if (leftSteps !== rightSteps) return rightSteps - leftSteps;
+  }
+
   if (left.rank !== right.rank) return left.rank - right.rank;
   if (left.priorityRank !== right.priorityRank) return left.priorityRank - right.priorityRank;
   return left.createdAtMs - right.createdAtMs;
@@ -9360,6 +9407,38 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
         details: Record<string, unknown>;
       };
 
+  /**
+   * SYN-2906 — is this wake comment from a person, rather than another agent?
+   *
+   * Fails CLOSED: anything that is not unambiguously a human authorship row is
+   * treated as non-human. In particular a comment carrying `derivedAuthorAgentId`
+   * is an agent write that merely *presents* as a user (an expired agent JWT
+   * lands as the board actor with a normal 201), so it must not count as a
+   * person asking for the issue to be reopened.
+   */
+  async function isHumanAuthoredComment(companyId: string, issueId: string, commentId: string) {
+    const comment = await db
+      .select({
+        authorType: issueComments.authorType,
+        authorUserId: issueComments.authorUserId,
+        authorAgentId: issueComments.authorAgentId,
+        derivedAuthorAgentId: issueComments.derivedAuthorAgentId,
+      })
+      .from(issueComments)
+      .where(
+        and(
+          eq(issueComments.id, commentId),
+          eq(issueComments.issueId, issueId),
+          eq(issueComments.companyId, companyId),
+        ),
+      )
+      .then((rows) => rows[0] ?? null);
+    if (!comment) return false;
+    if (comment.authorAgentId || comment.derivedAuthorAgentId) return false;
+    if (comment.authorType === "agent" || comment.authorType === "system") return false;
+    return Boolean(comment.authorUserId);
+  }
+
   async function evaluateQueuedRunStaleness(
     run: typeof heartbeatRuns.$inferSelect,
     issueId: string,
@@ -9436,12 +9515,34 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
     }
 
     if (issue.status === "done" || issue.status === "cancelled") {
-      if (!resumeIntent && !wakeCommentId) {
+      // SYN-2906 defect B. This gate has always existed; it was defeated by the
+      // bare `wakeCommentId` clause, because an agent `agent://` mention IS a
+      // wake comment. Measured on the CTO queue 2026-07-27: 16 of 141 queued
+      // runs targeted a done/cancelled issue, all 16 carried a wakeCommentId,
+      // 0 carried resumeIntent, and every reviving comment was agent-authored
+      // (Vex 6, Tycho 3, Atlas 3, Nyx 2, Lux 2, Ra 1). So the escape hatch was
+      // taken 100% of the time and the gate never once fired.
+      //
+      // A human comment still revives a closed issue — that is a person asking
+      // for more work and it must not be swallowed. An agent comment does not:
+      // per the standing execution contract, "generic agent comments on closed
+      // issues are inert by default" and reopening takes explicit `resume: true`
+      // (which arrives here as resumeIntent).
+      const humanRevival = wakeCommentId
+        ? await isHumanAuthoredComment(run.companyId, issueId, wakeCommentId)
+        : false;
+      if (!resumeIntent && !humanRevival) {
         return {
           stale: true,
           errorCode: "issue_terminal_status",
           reason: `Cancelled because issue reached terminal status (${issue.status}) before the queued run could start`,
-          details: { issueId, currentStatus: issue.status },
+          details: {
+            issueId,
+            currentStatus: issue.status,
+            wakeCommentId,
+            wakeReason,
+            revivalRequires: "resume: true, or a human-authored comment",
+          },
         };
       }
     }

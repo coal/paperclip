@@ -1127,6 +1127,187 @@ describeEmbeddedPostgres("heartbeat stale queued-run invalidation", () => {
     expect(countExecuteCallsForRun(runId)).toBe(0);
   });
 
+  describe("SYN-2906 defect B — who may revive a terminal issue", () => {
+    // The gate above always existed and never once fired in production: an
+    // `agent://` mention IS a wake comment, so the bare `wakeCommentId` clause
+    // took the escape hatch every time. Measured on the CTO queue 2026-07-27 —
+    // 16 of 141 queued runs targeted a done/cancelled issue, all 16 carried a
+    // wakeCommentId, 0 carried resumeIntent, and every reviving comment was
+    // agent-authored.
+    async function seedTerminalIssueWithComment(input: {
+      companyId: string;
+      agentId: string;
+      author: "agent" | "user";
+      status?: "done" | "cancelled";
+    }) {
+      const issueId = randomUUID();
+      await db.insert(issues).values({
+        id: issueId,
+        companyId: input.companyId,
+        title: "Already-completed task",
+        status: input.status ?? "done",
+        priority: "medium",
+        assigneeAgentId: input.agentId,
+      });
+      const commentId = randomUUID();
+      await db.insert(issueComments).values({
+        id: commentId,
+        companyId: input.companyId,
+        issueId,
+        authorType: input.author,
+        authorAgentId: input.author === "agent" ? input.agentId : null,
+        authorUserId: input.author === "user" ? "cole@example.com" : null,
+        body: "Following up on this.",
+      });
+      return { issueId, commentId };
+    }
+
+    const runStatus = (runId: string) =>
+      db
+        .select({ status: heartbeatRuns.status, errorCode: heartbeatRuns.errorCode })
+        .from(heartbeatRuns)
+        .where(eq(heartbeatRuns.id, runId))
+        .then((rows) => rows[0] ?? null);
+
+    it("cancels an agent mention on a done issue instead of dispatching it", async () => {
+      const { companyId, agentId } = await seedCompanyAndAgent();
+      const { issueId, commentId } = await seedTerminalIssueWithComment({
+        companyId,
+        agentId,
+        author: "agent",
+      });
+
+      const { runId } = await seedQueuedRun({
+        companyId,
+        agentId,
+        issueId,
+        wakeReason: "issue_comment_mentioned",
+        invocationSource: "automation",
+        contextExtras: { commentId, wakeCommentId: commentId, wakeCommentIds: [commentId] },
+      });
+
+      await heartbeat.resumeQueuedRuns();
+      await waitForCondition(async () => (await runStatus(runId))?.status === "cancelled");
+
+      const run = await runStatus(runId);
+      expect(run?.status).toBe("cancelled");
+      // Must stay distinguishable from a real failure (Ra's SYN-2891 caveat):
+      // `cancelled` with a named errorCode, never `failed`.
+      expect(run?.errorCode).toBe("issue_terminal_status");
+      expect(countExecuteCallsForRun(runId)).toBe(0);
+    });
+
+    it("cancels an agent mention on a cancelled issue too", async () => {
+      const { companyId, agentId } = await seedCompanyAndAgent();
+      const { issueId, commentId } = await seedTerminalIssueWithComment({
+        companyId,
+        agentId,
+        author: "agent",
+        status: "cancelled",
+      });
+
+      const { runId } = await seedQueuedRun({
+        companyId,
+        agentId,
+        issueId,
+        wakeReason: "issue_comment_mentioned",
+        invocationSource: "automation",
+        contextExtras: { commentId, wakeCommentId: commentId },
+      });
+
+      await heartbeat.resumeQueuedRuns();
+      await waitForCondition(async () => (await runStatus(runId))?.status === "cancelled");
+      expect((await runStatus(runId))?.errorCode).toBe("issue_terminal_status");
+      expect(countExecuteCallsForRun(runId)).toBe(0);
+    });
+
+    it("still dispatches a HUMAN comment on a done issue", async () => {
+      // A person asking for more work on a closed issue must not be swallowed.
+      const { companyId, agentId } = await seedCompanyAndAgent();
+      const { issueId, commentId } = await seedTerminalIssueWithComment({
+        companyId,
+        agentId,
+        author: "user",
+      });
+
+      const { runId } = await seedQueuedRun({
+        companyId,
+        agentId,
+        issueId,
+        wakeReason: "issue_comment_mentioned",
+        contextExtras: { commentId, wakeCommentId: commentId },
+      });
+
+      await heartbeat.resumeQueuedRuns();
+      await waitForCondition(async () => (await runStatus(runId))?.status === "succeeded");
+
+      const run = await runStatus(runId);
+      expect(run?.status).toBe("succeeded");
+      expect(run?.errorCode).toBeNull();
+      expect(countExecuteCallsForRun(runId)).toBe(1);
+    });
+
+    it("still dispatches an agent wake carrying explicit resume intent", async () => {
+      const { companyId, agentId } = await seedCompanyAndAgent();
+      const { issueId, commentId } = await seedTerminalIssueWithComment({
+        companyId,
+        agentId,
+        author: "agent",
+      });
+
+      const { runId } = await seedQueuedRun({
+        companyId,
+        agentId,
+        issueId,
+        wakeReason: "issue_comment_mentioned",
+        contextExtras: {
+          commentId,
+          wakeCommentId: commentId,
+          resumeIntent: true,
+          followUpRequested: true,
+        },
+      });
+
+      await heartbeat.resumeQueuedRuns();
+      await waitForCondition(async () => (await runStatus(runId))?.status === "succeeded");
+      expect(countExecuteCallsForRun(runId)).toBe(1);
+    });
+
+    it("negative control — an agent mention on an OPEN issue still dispatches", async () => {
+      const { companyId, agentId } = await seedCompanyAndAgent();
+      const issueId = randomUUID();
+      await db.insert(issues).values({
+        id: issueId,
+        companyId,
+        title: "Open task",
+        status: "in_progress",
+        priority: "medium",
+        assigneeAgentId: agentId,
+      });
+      const commentId = randomUUID();
+      await db.insert(issueComments).values({
+        id: commentId,
+        companyId,
+        issueId,
+        authorType: "agent",
+        authorAgentId: agentId,
+        body: "Please take a look.",
+      });
+
+      const { runId } = await seedQueuedRun({
+        companyId,
+        agentId,
+        issueId,
+        wakeReason: "issue_comment_mentioned",
+        contextExtras: { commentId, wakeCommentId: commentId },
+      });
+
+      await heartbeat.resumeQueuedRuns();
+      await waitForCondition(async () => (await runStatus(runId))?.status === "succeeded");
+      expect(countExecuteCallsForRun(runId)).toBe(1);
+    });
+  });
+
   it("cancels queued max-turn continuations when the issue is no longer in_progress before the run starts", async () => {
     const { companyId, agentId } = await seedCompanyAndAgent();
     const issueId = randomUUID();

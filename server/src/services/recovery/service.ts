@@ -815,6 +815,20 @@ export function recoveryService(db: Db, deps: { enqueueWakeup: RecoveryWakeup })
     });
   }
 
+  // SYN-2903: an issue whose blockers are unresolved is refused downstream in
+  // heartbeat.ts (`issue_dependencies_blocked`). The liveness dispatch below
+  // carries no comment id, so it can never qualify for the interaction-wake
+  // exception that lets a mention through a blocked issue - the refusal is
+  // guaranteed, not probable. Deciding it here is therefore behaviour-preserving
+  // on dispatch and only removes work the sweep was structurally certain to
+  // throw away.
+  async function isDependencyBlockedForDispatch(issue: typeof issues.$inferSelect) {
+    const readiness = await issuesSvc
+      .listDependencyReadiness(issue.companyId, [issue.id])
+      .then((rows) => rows.get(issue.id) ?? null);
+    return Boolean(readiness && !readiness.isDependencyReady);
+  }
+
   async function isInvocationBudgetBlocked(issue: typeof issues.$inferSelect, agentId: string) {
     const budgetBlock = await budgets.getInvocationBlock(issue.companyId, agentId, {
       issueId: issue.id,
@@ -3082,6 +3096,16 @@ export function recoveryService(db: Db, deps: { enqueueWakeup: RecoveryWakeup })
       if (issue.status === "todo") {
         if (!latestRun) {
           if (await hasQueuedIssueWake(issue.companyId, issue.id)) {
+            result.skipped += 1;
+            continue;
+          }
+
+          // SYN-2903: without this the sweep re-dispatches every ~30s forever.
+          // The dispatch is refused downstream for unresolved blockers, and
+          // because a refusal creates no run, `!latestRun` stays true - so the
+          // loop has no termination condition and each pass left a permanent
+          // wakeup row. This was the single largest generator on the platform.
+          if (await isDependencyBlockedForDispatch(issue)) {
             result.skipped += 1;
             continue;
           }

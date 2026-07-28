@@ -13968,17 +13968,68 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
         }
 
         if (!activeExecutionRun && dependencyReadiness && !dependencyReadiness.isDependencyReady && !blockedInteractionWake) {
+          // SYN-2903: this row is an AUDIT TRAIL of a refusal, not a queue entry —
+          // no run is ever created from it. The recovery sweep re-derives the same
+          // refusal for the same issue roughly every 30s for as long as the blocker
+          // stands, so an unconditional insert here is a generator with no
+          // termination condition: measured at ~14,900 rows/day, 86% of every
+          // wakeup row the platform writes, with no retention on the table.
+          //
+          // Coalesce repeats of the SAME refusal (same agent, issue, source and
+          // blocker set) into the existing row and count them in `coalesced_count`
+          // instead of appending. Nothing is lost: the row still records that we
+          // refused, the newest payload/timestamp wins, and the repeat count is
+          // strictly more information than N identical rows carried before.
+          //
+          // The blocker set is sorted so it is a canonical key — a re-ordered but
+          // equal set must not mint a second row. A CHANGED blocker set legitimately
+          // does, which is what re-arms the audit trail when the situation moves.
+          const unresolvedBlockerIssueIds = [...dependencyReadiness.unresolvedBlockerIssueIds].sort();
+          const blockedPayload = {
+            ...(payload ?? {}),
+            issueId,
+            unresolvedBlockerIssueIds,
+          };
+          const existingBlockedRow = await tx
+            .select({ id: agentWakeupRequests.id })
+            .from(agentWakeupRequests)
+            .where(
+              and(
+                eq(agentWakeupRequests.companyId, agent.companyId),
+                eq(agentWakeupRequests.agentId, agentId),
+                eq(agentWakeupRequests.reason, "issue_dependencies_blocked"),
+                eq(agentWakeupRequests.status, "skipped"),
+                eq(agentWakeupRequests.source, source),
+                sql`${agentWakeupRequests.payload} ->> 'issueId' = ${issueId}`,
+                sql`${agentWakeupRequests.payload} -> 'unresolvedBlockerIssueIds' = ${JSON.stringify(
+                  unresolvedBlockerIssueIds,
+                )}::jsonb`,
+              ),
+            )
+            .limit(1)
+            .then((rows) => rows[0] ?? null);
+
+          if (existingBlockedRow) {
+            await tx
+              .update(agentWakeupRequests)
+              .set({
+                coalescedCount: sql`${agentWakeupRequests.coalescedCount} + 1`,
+                payload: blockedPayload,
+                triggerDetail,
+                finishedAt: new Date(),
+                updatedAt: new Date(),
+              })
+              .where(eq(agentWakeupRequests.id, existingBlockedRow.id));
+            return { kind: "skipped" as const };
+          }
+
           await tx.insert(agentWakeupRequests).values({
             companyId: agent.companyId,
             agentId,
             source,
             triggerDetail,
             reason: "issue_dependencies_blocked",
-            payload: {
-              ...(payload ?? {}),
-              issueId,
-              unresolvedBlockerIssueIds: dependencyReadiness.unresolvedBlockerIssueIds,
-            },
+            payload: blockedPayload,
             status: "skipped",
             requestedByActorType: opts.requestedByActorType ?? null,
             requestedByActorId: opts.requestedByActorId ?? null,

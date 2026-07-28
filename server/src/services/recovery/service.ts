@@ -2392,6 +2392,14 @@ export function recoveryService(db: Db, deps: { enqueueWakeup: RecoveryWakeup })
     return recovery;
   }
 
+  /** Every action kind `escalateStrandedAssignedIssue` can produce — all of them transfer ownership. */
+  const STRANDED_RECOVERY_ACTION_KINDS = [
+    "stranded_assigned_issue",
+    "missing_disposition",
+    "workspace_validation",
+    "configuration_validation",
+  ] as const;
+
   function strandedRecoveryActionKind(cause: StrandedRecoveryCause) {
     return cause === SUCCESSFUL_RUN_MISSING_STATE_REASON
       ? "missing_disposition" as const
@@ -2591,11 +2599,152 @@ export function recoveryService(db: Db, deps: { enqueueWakeup: RecoveryWakeup })
     ].join("\n");
   }
 
+  /**
+   * SYN-2951 host-health interlock.
+   *
+   * The stranded-issue sweep cannot, on its own, tell "this one agent is stuck" from "the whole
+   * box is down". During a fleet-wide outage every agent is stranded by definition, so the sweep
+   * fires on everything at once and escalates each issue up the `reportsTo` chain. The CEO has no
+   * manager, so the CEO is the absorbing state of every escalation chain, and under SYN-1894 only
+   * the new assignee can move an issue back. That converts an infrastructure outage into a
+   * permanent org-chart mutation.
+   *
+   * The discriminator is DISTINCT FAILING AGENTS, not the success rate alone. A success rate of 0
+   * is the normal reading for a single genuinely-stranded agent, so gating on it would narrow the
+   * sweep into silence and lose the case it exists to serve.
+   */
+  const FLEET_OUTAGE_WINDOW_MS = 30 * 60 * 1000;
+  const FLEET_OUTAGE_MIN_DISTINCT_FAILING_AGENTS = 3;
+  const FLEET_OUTAGE_MAX_SUCCESS_RATE = 0.05;
+
+  /**
+   * SYN-2951 fan-out cap. Nineteen escalations onto one owner in three hours is a transfer, not a
+   * recovery. Counted against durable `issue_recovery_actions` rows rather than a per-sweep
+   * counter, so it still holds when the sweep re-fires every few minutes.
+   */
+  const STRANDED_ESCALATION_WINDOW_MS = 60 * 60 * 1000;
+  const STRANDED_ESCALATION_MAX_PER_OWNER_PER_WINDOW = 5;
+
+  type FleetOutageVerdict = {
+    outage: boolean;
+    failed: number;
+    succeeded: number;
+    distinctFailingAgents: number;
+  };
+
+  /** Per-sweep memo so one sweep does not re-run this query per candidate issue. */
+  let fleetOutageMemo: Map<string, Promise<FleetOutageVerdict>> | null = null;
+
+  async function computeFleetOutage(companyId: string): Promise<FleetOutageVerdict> {
+    const since = new Date(Date.now() - FLEET_OUTAGE_WINDOW_MS);
+    const [row] = await db
+      .select({
+        failed: sql<number>`count(*) filter (where ${heartbeatRuns.status} = 'failed')::int`,
+        succeeded: sql<number>`count(*) filter (where ${heartbeatRuns.status} = 'succeeded')::int`,
+        distinctFailingAgents:
+          sql<number>`count(distinct ${heartbeatRuns.agentId}) filter (where ${heartbeatRuns.status} = 'failed')::int`,
+      })
+      .from(heartbeatRuns)
+      .where(and(eq(heartbeatRuns.companyId, companyId), gte(heartbeatRuns.startedAt, since)));
+
+    const failed = Number(row?.failed ?? 0);
+    const succeeded = Number(row?.succeeded ?? 0);
+    const distinctFailingAgents = Number(row?.distinctFailingAgents ?? 0);
+    const terminal = failed + succeeded;
+    const successRate = terminal === 0 ? 1 : succeeded / terminal;
+
+    return {
+      // Both arms required: enough distinct agents failing to rule out a single stuck agent, AND
+      // essentially nothing succeeding, to rule out a healthy fleet that merely has some failures.
+      outage: distinctFailingAgents >= FLEET_OUTAGE_MIN_DISTINCT_FAILING_AGENTS &&
+        successRate <= FLEET_OUTAGE_MAX_SUCCESS_RATE,
+      failed,
+      succeeded,
+      distinctFailingAgents,
+    };
+  }
+
+  function evaluateFleetOutage(companyId: string): Promise<FleetOutageVerdict> {
+    if (!fleetOutageMemo) return computeFleetOutage(companyId);
+    const cached = fleetOutageMemo.get(companyId);
+    if (cached) return cached;
+    const pending = computeFleetOutage(companyId);
+    fleetOutageMemo.set(companyId, pending);
+    return pending;
+  }
+
+  async function countRecentEscalationsForOwner(companyId: string, ownerAgentId: string) {
+    const since = new Date(Date.now() - STRANDED_ESCALATION_WINDOW_MS);
+    const [row] = await db
+      .select({ count: sql<number>`count(*)::int` })
+      .from(issueRecoveryActions)
+      .where(
+        and(
+          eq(issueRecoveryActions.companyId, companyId),
+          eq(issueRecoveryActions.ownerAgentId, ownerAgentId),
+          inArray(issueRecoveryActions.kind, STRANDED_RECOVERY_ACTION_KINDS),
+          gte(issueRecoveryActions.createdAt, since),
+        ),
+      );
+    return Number(row?.count ?? 0);
+  }
+
+  /**
+   * Returns a reason string when this escalation must be suppressed, or null to proceed.
+   * Suppression is deliberately scoped to ESCALATION only — the requeue/dispatch paths in the
+   * sweep stay live, because those are what actually get work moving again after an outage.
+   */
+  async function strandedEscalationSuppressionReason(input: {
+    issue: typeof issues.$inferSelect;
+    ownerAgentId?: string | null;
+  }): Promise<string | null> {
+    const verdict = await evaluateFleetOutage(input.issue.companyId);
+    if (verdict.outage) {
+      logger.warn(
+        {
+          issueId: input.issue.id,
+          identifier: input.issue.identifier,
+          companyId: input.issue.companyId,
+          failed: verdict.failed,
+          succeeded: verdict.succeeded,
+          distinctFailingAgents: verdict.distinctFailingAgents,
+          windowMinutes: FLEET_OUTAGE_WINDOW_MS / 60000,
+        },
+        "SYN-2951 stranded-issue escalation suppressed: fleet-wide outage detected, not an agent-local strand",
+      );
+      return "fleet_outage";
+    }
+
+    if (input.ownerAgentId) {
+      const recent = await countRecentEscalationsForOwner(input.issue.companyId, input.ownerAgentId);
+      if (recent >= STRANDED_ESCALATION_MAX_PER_OWNER_PER_WINDOW) {
+        logger.warn(
+          {
+            issueId: input.issue.id,
+            identifier: input.issue.identifier,
+            companyId: input.issue.companyId,
+            ownerAgentId: input.ownerAgentId,
+            recentEscalations: recent,
+            cap: STRANDED_ESCALATION_MAX_PER_OWNER_PER_WINDOW,
+            windowMinutes: STRANDED_ESCALATION_WINDOW_MS / 60000,
+          },
+          "SYN-2951 stranded-issue escalation suppressed: per-owner fan-out cap reached",
+        );
+        return "owner_fanout_cap";
+      }
+    }
+
+    return null;
+  }
+
   async function escalateStrandedRecoveryIssueInPlace(input: {
     issue: typeof issues.$inferSelect;
     previousStatus: StrandedPreviousStatus;
     latestRun: LatestIssueRun;
   }) {
+    // SYN-2951: an outage is not a routing event.
+    if (await strandedEscalationSuppressionReason({ issue: input.issue })) return null;
+
     const updated = await issuesSvc.update(input.issue.id, { status: "blocked" });
     if (!updated) return null;
 
@@ -2742,6 +2891,22 @@ export function recoveryService(db: Db, deps: { enqueueWakeup: RecoveryWakeup })
     }
 
     const recoveryCause = input.recoveryCause ?? "stranded_assigned_issue";
+
+    // SYN-2951: resolve the prospective owner BEFORE mutating anything, so the fleet-outage
+    // interlock and the per-owner fan-out cap can both refuse without leaving partial state.
+    const prospectiveOwnerAgentId = await resolveStrandedIssueRecoveryOwnerAgentId(
+      input.issue,
+      input.recoveryOwnerAgentId,
+    );
+    if (
+      await strandedEscalationSuppressionReason({
+        issue: input.issue,
+        ownerAgentId: prospectiveOwnerAgentId,
+      })
+    ) {
+      return null;
+    }
+
     const recoveryAction = await ensureSourceScopedStrandedRecoveryAction({
       issue: input.issue,
       previousStatus: input.previousStatus,
@@ -2900,6 +3065,16 @@ export function recoveryService(db: Db, deps: { enqueueWakeup: RecoveryWakeup })
   }
 
   async function reconcileStrandedAssignedIssues() {
+    // SYN-2951: one fleet-health verdict per company per sweep, not per candidate issue.
+    fleetOutageMemo = new Map<string, Promise<FleetOutageVerdict>>();
+    try {
+      return await runStrandedAssignedIssueReconcile();
+    } finally {
+      fleetOutageMemo = null;
+    }
+  }
+
+  async function runStrandedAssignedIssueReconcile() {
     const candidates = await db
       .select()
       .from(issues)

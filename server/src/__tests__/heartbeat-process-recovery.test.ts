@@ -4534,4 +4534,137 @@ describeEmbeddedPostgres("heartbeat orphaned process recovery", () => {
     const runs = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
     expect(runs).toHaveLength(1);
   });
+
+  // === SYN-2951: host-health interlock on the stranded-issue sweep ===
+  //
+  // The sweep could not tell "this one agent is stuck" from "the whole box is down". On
+  // 2026-07-27T22:00Z a 3.5h fleet-wide outage (0 succeeded / 347 failed) made every agent
+  // stranded by definition, so the sweep escalated 41 issues up the reportsTo chain in one
+  // window — 19 of them onto the CEO, who is the absorbing state of every chain.
+  //
+  // Both arms are required. Gating on success rate alone would suppress the single-stranded-agent
+  // case too (one stuck agent also reads 0% success), narrowing the sweep into silence. The
+  // discriminator is DISTINCT FAILING AGENTS, so these tests differ only in that variable.
+
+  /** The interlock reads a trailing 30-minute window off wall-clock now; fixtures date to 2026-03. */
+  async function makeRunRecent(runId: string) {
+    const now = new Date();
+    await db
+      .update(heartbeatRuns)
+      .set({
+        startedAt: new Date(now.getTime() - 5 * 60 * 1000),
+        finishedAt: now,
+        updatedAt: now,
+      })
+      .where(eq(heartbeatRuns.id, runId));
+  }
+
+  async function seedRecentFleetRuns(input: {
+    companyId: string;
+    agentCount: number;
+    status: "failed" | "succeeded";
+    label: string;
+  }) {
+    const now = new Date();
+    for (let index = 0; index < input.agentCount; index += 1) {
+      const peerAgentId = randomUUID();
+      await db.insert(agents).values({
+        id: peerAgentId,
+        companyId: input.companyId,
+        name: `${input.label}${index}`,
+        role: "engineer",
+        status: "idle",
+        adapterType: "codex_local",
+        adapterConfig: {},
+        runtimeConfig: {},
+        permissions: {},
+      });
+      await db.insert(heartbeatRuns).values({
+        id: randomUUID(),
+        companyId: input.companyId,
+        agentId: peerAgentId,
+        invocationSource: "heartbeat",
+        triggerDetail: "system",
+        status: input.status,
+        contextSnapshot: {},
+        startedAt: new Date(now.getTime() - (5 + index) * 60 * 1000),
+        finishedAt: now,
+        updatedAt: now,
+        errorCode: input.status === "failed" ? "adapter_failed" : null,
+        error: input.status === "failed" ? "host wedged" : null,
+      });
+    }
+  }
+
+  it("suppresses stranded escalation entirely during a fleet-wide outage (SYN-2951)", async () => {
+    const { companyId, agentId, issueId, runId } = await seedStrandedIssueFixture({
+      status: "in_progress",
+      runStatus: "failed",
+      retryReason: "issue_continuation_needed",
+    });
+    await makeRunRecent(runId);
+    // Three peers + the fixture's own agent = 4 distinct agents failing, nothing succeeding.
+    await seedRecentFleetRuns({ companyId, agentCount: 3, status: "failed", label: "OutagePeer" });
+
+    const heartbeat = heartbeatService(db);
+    const result = await heartbeat.reconcileStrandedAssignedIssues();
+
+    expect(result.escalated).toBe(0);
+
+    // The issue must be left completely untouched — not blocked, not reassigned.
+    const issue = await db.select().from(issues).where(eq(issues.id, issueId)).then((rows) => rows[0] ?? null);
+    expect(issue?.status).toBe("in_progress");
+    expect(issue?.assigneeAgentId).toBe(agentId);
+
+    // And no ownership-transferring recovery action may be written.
+    const actions = await db
+      .select()
+      .from(issueRecoveryActions)
+      .where(eq(issueRecoveryActions.companyId, companyId));
+    expect(actions).toHaveLength(0);
+  });
+
+  it("still escalates a single stranded agent while the fleet is healthy (SYN-2951)", async () => {
+    const { companyId, issueId, runId } = await seedStrandedIssueFixture({
+      status: "in_progress",
+      runStatus: "failed",
+      retryReason: "issue_continuation_needed",
+    });
+    // Identical to the outage arm except for the ONE variable: no other agents are failing.
+    await makeRunRecent(runId);
+
+    const heartbeat = heartbeatService(db);
+    const result = await heartbeat.reconcileStrandedAssignedIssues();
+
+    expect(result.escalated).toBe(1);
+    expect(result.issueIds).toEqual([issueId]);
+
+    const issue = await db.select().from(issues).where(eq(issues.id, issueId)).then((rows) => rows[0] ?? null);
+    expect(issue?.status).toBe("blocked");
+
+    const actions = await db
+      .select()
+      .from(issueRecoveryActions)
+      .where(eq(issueRecoveryActions.companyId, companyId));
+    expect(actions).toHaveLength(1);
+  });
+
+  it("escalates when many agents fail but the fleet is still completing work (SYN-2951)", async () => {
+    const { issueId, companyId, runId } = await seedStrandedIssueFixture({
+      status: "in_progress",
+      runStatus: "failed",
+      retryReason: "issue_continuation_needed",
+    });
+    await makeRunRecent(runId);
+    // 4 distinct agents failing clears the distinct-agent arm, but the fleet is plainly alive.
+    await seedRecentFleetRuns({ companyId, agentCount: 3, status: "failed", label: "NoisyPeer" });
+    await seedRecentFleetRuns({ companyId, agentCount: 6, status: "succeeded", label: "HealthyPeer" });
+
+    const heartbeat = heartbeatService(db);
+    const result = await heartbeat.reconcileStrandedAssignedIssues();
+
+    // Both arms of the predicate must hold to call it an outage; this is a busy, healthy fleet.
+    expect(result.escalated).toBe(1);
+    expect(result.issueIds).toEqual([issueId]);
+  });
 });

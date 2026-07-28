@@ -117,4 +117,62 @@ describe("heartbeat stop metadata", () => {
       timeoutFired: false,
     });
   });
+
+  describe("completed_dirty_exit survives persistence (SYN-2891)", () => {
+    // Measured 2026-07-28: the adapter set stopReason correctly (dirtyExitCode
+    // landed on 24/24 rows) and the merge clobbered it to "completed", leaving
+    // a dirty exit indistinguishable from a clean success once stored.
+    it("carries the adapter's completed_dirty_exit through a succeeded outcome", () => {
+      const merged = mergeHeartbeatRunStopMetadata(
+        { stopReason: "completed_dirty_exit", dirtyExitCode: 143, dirtyExitSignal: null },
+        buildHeartbeatRunStopMetadata({
+          adapterType: "claude_local",
+          adapterConfig: {},
+          outcome: "succeeded",
+        }),
+      );
+
+      expect(merged.stopReason).toBe("completed_dirty_exit");
+      expect(merged.dirtyExitCode).toBe(143);
+      expect(merged.timeoutFired).toBe(false);
+    });
+
+    it("still reports completed for an ordinary clean success", () => {
+      const merged = mergeHeartbeatRunStopMetadata(
+        { summary: "done" },
+        buildHeartbeatRunStopMetadata({
+          adapterType: "claude_local",
+          adapterConfig: {},
+          outcome: "succeeded",
+        }),
+      );
+
+      expect(merged.stopReason).toBe("completed");
+    });
+
+    it("never invents completed_dirty_exit from the outcome alone", () => {
+      expect(
+        buildHeartbeatRunStopMetadata({
+          adapterType: "claude_local",
+          adapterConfig: {},
+          outcome: "succeeded",
+        }).stopReason,
+      ).toBe("completed");
+    });
+
+    it("does not let a dirty exit mask a genuine terminal reason", () => {
+      // A timed-out run is a real failure; the adapter must not be able to
+      // relabel it as a merely-dirty success.
+      const merged = mergeHeartbeatRunStopMetadata(
+        { stopReason: "timeout" },
+        buildHeartbeatRunStopMetadata({
+          adapterType: "claude_local",
+          adapterConfig: {},
+          outcome: "timed_out",
+        }),
+      );
+
+      expect(merged.stopReason).toBe("timeout");
+    });
+  });
 });

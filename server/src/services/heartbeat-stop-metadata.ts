@@ -8,7 +8,12 @@ export type HeartbeatRunStopReason =
   | "paused"
   | "max_turns_exhausted"
   | "process_lost"
-  | "adapter_failed";
+  | "adapter_failed"
+  // SYN-2891: the run's result event reported success and the process then
+  // exited non-zero at teardown. The outcome IS "succeeded" (it must not be
+  // retried), so this is never inferred — it is only ever carried over from
+  // the adapter's resultJson by mergeHeartbeatRunStopMetadata.
+  | "completed_dirty_exit";
 
 export interface HeartbeatRunTimeoutPolicy {
   effectiveTimeoutSec: number | null;
@@ -45,6 +50,25 @@ export function normalizeMaxTurnStopReason(value: unknown): Extract<HeartbeatRun
   return value === "max_turns_exhausted" || value === "turn_limit_exhausted"
     ? "max_turns_exhausted"
     : null;
+}
+
+/**
+ * SYN-2891: stop reasons the ADAPTER establishes and the server must not
+ * re-derive.
+ *
+ * `inferHeartbeatRunStopReason` maps `outcome === "succeeded"` to `"completed"`
+ * unconditionally, so any adapter-set reason that coexists with a successful
+ * outcome is destroyed on the way to persistence unless it is listed here.
+ * `completed_dirty_exit` is exactly that shape: the run succeeded (and must not
+ * be retried) but the process did not exit cleanly, and that distinction is the
+ * only thing separating it from an ordinary clean success once stored.
+ */
+export function normalizeAdapterEstablishedStopReason(
+  value: unknown,
+): Extract<HeartbeatRunStopReason, "max_turns_exhausted" | "completed_dirty_exit"> | null {
+  const maxTurn = normalizeMaxTurnStopReason(value);
+  if (maxTurn) return maxTurn;
+  return value === "completed_dirty_exit" ? "completed_dirty_exit" : null;
 }
 
 export function resolveHeartbeatRunTimeoutPolicy(
@@ -116,10 +140,10 @@ export function mergeHeartbeatRunStopMetadata(
   resultJson: Record<string, unknown> | null | undefined,
   metadata: HeartbeatRunStopMetadata,
 ): Record<string, unknown> {
-  const existingMaxTurnStopReason = normalizeMaxTurnStopReason(resultJson?.stopReason);
+  const adapterEstablishedStopReason = normalizeAdapterEstablishedStopReason(resultJson?.stopReason);
   return {
     ...(resultJson ?? {}),
-    stopReason: existingMaxTurnStopReason ?? metadata.stopReason,
+    stopReason: adapterEstablishedStopReason ?? metadata.stopReason,
     effectiveTimeoutSec: metadata.effectiveTimeoutSec,
     timeoutConfigured: metadata.timeoutConfigured,
     timeoutSource: metadata.timeoutSource,

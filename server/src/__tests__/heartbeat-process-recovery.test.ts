@@ -4667,4 +4667,148 @@ describeEmbeddedPostgres("heartbeat orphaned process recovery", () => {
     expect(result.escalated).toBe(1);
     expect(result.issueIds).toEqual([issueId]);
   });
+
+  // === SYN-2951: the return path — `returnOwnerAgentId` finally has a consumer ===
+  //
+  // Before this, `returnOwnerAgentId` was written on every escalation and read by nothing, so an
+  // escalation was permanent: under the ownership boundary only the new assignee can move an issue
+  // back. These arms prove the column is now load-bearing, and prove the return does not fire on
+  // an agent that is still failing (which would repeal the retained negative control by the back
+  // door — the escalation would be undone as fast as it was made).
+
+  /** Escalate for real, with a manager above the assignee so ownership genuinely transfers. */
+  async function seedEscalatedStrandedIssue() {
+    const seeded = await seedStrandedIssueFixture({
+      status: "in_progress",
+      runStatus: "failed",
+      retryReason: "issue_continuation_needed",
+    });
+    const managerAgentId = randomUUID();
+    await db.insert(agents).values({
+      id: managerAgentId,
+      companyId: seeded.companyId,
+      name: "ReturnPathManager",
+      role: "engineer",
+      status: "idle",
+      adapterType: "codex_local",
+      adapterConfig: {},
+      runtimeConfig: {},
+      permissions: {},
+    });
+    await db.update(agents).set({ reportsTo: managerAgentId }).where(eq(agents.id, seeded.agentId));
+    await makeRunRecent(seeded.runId);
+
+    const escalation = await heartbeatService(db).reconcileStrandedAssignedIssues();
+    expect(escalation.escalated).toBe(1);
+
+    const escalated = await db
+      .select()
+      .from(issues)
+      .where(eq(issues.id, seeded.issueId))
+      .then((rows) => rows[0] ?? null);
+    // Precondition for both arms: the work really did move off the original assignee.
+    expect(escalated?.status).toBe("blocked");
+    expect(escalated?.assigneeAgentId).toBe(managerAgentId);
+
+    // The escalation enqueues a status-only triage wake for the recovery owner, which starts a run
+    // immediately. A LIVE run is a real handoff and correctly vetoes any return, so let it reach a
+    // terminal state — as it does within seconds in production — before testing the return path.
+    await db
+      .update(heartbeatRuns)
+      .set({ status: "succeeded", finishedAt: new Date(), updatedAt: new Date() })
+      .where(
+        and(
+          eq(heartbeatRuns.companyId, seeded.companyId),
+          eq(heartbeatRuns.agentId, managerAgentId),
+          inArray(heartbeatRuns.status, ["queued", "running", "scheduled_retry"]),
+        ),
+      );
+
+    return { ...seeded, managerAgentId };
+  }
+
+  /** The signal that the box came back: a succeeded run for that agent AFTER the escalation. */
+  async function seedSucceededRunForAgent(companyId: string, agentId: string) {
+    await db.insert(heartbeatRuns).values({
+      id: randomUUID(),
+      companyId,
+      agentId,
+      invocationSource: "heartbeat",
+      triggerDetail: "system",
+      status: "succeeded",
+      contextSnapshot: {},
+      startedAt: new Date(Date.now() + 5_000),
+      finishedAt: new Date(Date.now() + 6_000),
+      updatedAt: new Date(Date.now() + 6_000),
+    });
+  }
+
+  it("returns an escalated issue to its original assignee once that agent is healthy again (SYN-2951)", async () => {
+    const { companyId, agentId, issueId, managerAgentId } = await seedEscalatedStrandedIssue();
+    await seedSucceededRunForAgent(companyId, agentId);
+
+    const result = await heartbeatService(db).reconcileStrandedAssignedIssues();
+
+    expect(result.returned).toBe(1);
+    expect(result.returnedIssueIds).toEqual([issueId]);
+
+    const issue = await db.select().from(issues).where(eq(issues.id, issueId)).then((rows) => rows[0] ?? null);
+    expect(issue?.assigneeAgentId).toBe(agentId);
+    // Restored to the pre-strand status, so it is a triage/dispatch candidate again. A `blocked`
+    // row with no blocker edge is invisible to every triage path we have, this sweep's included.
+    expect(issue?.status).toBe("in_progress");
+
+    const actions = await db
+      .select()
+      .from(issueRecoveryActions)
+      .where(eq(issueRecoveryActions.companyId, companyId));
+    expect(actions).toHaveLength(1);
+    expect(actions[0]?.status).toBe("resolved");
+    expect(actions[0]?.outcome).toBe("restored");
+    expect(actions[0]?.returnOwnerAgentId).toBe(agentId);
+
+    // No ping-pong: the same sweep that returned it must not escalate it straight back. The
+    // return runs first, so without the cooldown the reconcile pass would take it again at once.
+    expect(result.escalated).toBe(0);
+    expect(issue?.assigneeAgentId).not.toBe(managerAgentId);
+  });
+
+  it("does not return an escalated issue while the original assignee is still failing (SYN-2951)", async () => {
+    const { companyId, issueId, managerAgentId } = await seedEscalatedStrandedIssue();
+    // Identical to the arm above except for the ONE variable: no succeeded run for that agent.
+
+    const result = await heartbeatService(db).reconcileStrandedAssignedIssues();
+
+    expect(result.returned).toBe(0);
+
+    const issue = await db.select().from(issues).where(eq(issues.id, issueId)).then((rows) => rows[0] ?? null);
+    expect(issue?.status).toBe("blocked");
+    expect(issue?.assigneeAgentId).toBe(managerAgentId);
+
+    const actions = await db
+      .select()
+      .from(issueRecoveryActions)
+      .where(eq(issueRecoveryActions.companyId, companyId));
+    expect(actions[0]?.status).not.toBe("resolved");
+  });
+
+  it("does not return escalated work into a fleet that is still down (SYN-2951)", async () => {
+    const { companyId, agentId, issueId, managerAgentId } = await seedEscalatedStrandedIssue();
+    await seedSucceededRunForAgent(companyId, agentId);
+    // The agent looks healthy, but the box is wedged again — returning now just re-strands it.
+    // Enough failing peers to hold the success rate under the 5% arm despite the two succeeded
+    // runs already in the window (the agent's own, and the escalation's triage run). Seeded in
+    // batches of 20 because seedRecentFleetRuns backdates by index — one batch of 60 would push
+    // most of them past the 30-minute window and out of the measurement entirely.
+    for (const batch of ["StillDownA", "StillDownB", "StillDownC"]) {
+      await seedRecentFleetRuns({ companyId, agentCount: 20, status: "failed", label: batch });
+    }
+
+    const result = await heartbeatService(db).reconcileStrandedAssignedIssues();
+
+    expect(result.returned).toBe(0);
+
+    const issue = await db.select().from(issues).where(eq(issues.id, issueId)).then((rows) => rows[0] ?? null);
+    expect(issue?.assigneeAgentId).toBe(managerAgentId);
+  });
 });

@@ -1,4 +1,4 @@
-import { and, asc, desc, eq, gt, gte, inArray, isNull, notInArray, or, sql } from "drizzle-orm";
+import { and, asc, desc, eq, gt, gte, inArray, isNotNull, isNull, notInArray, or, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import {
   DEFAULT_ISSUE_GRAPH_LIVENESS_AUTO_RECOVERY_LOOKBACK_HOURS,
@@ -2715,6 +2715,19 @@ export function recoveryService(db: Db, deps: { enqueueWakeup: RecoveryWakeup })
       return "fleet_outage";
     }
 
+    if (await wasRecentlyReturnedFromEscalation(input.issue.companyId, input.issue.id)) {
+      logger.warn(
+        {
+          issueId: input.issue.id,
+          identifier: input.issue.identifier,
+          companyId: input.issue.companyId,
+          cooldownMinutes: STRANDED_RETURN_COOLDOWN_MS / 60000,
+        },
+        "SYN-2951 stranded-issue escalation suppressed: issue was returned to its original assignee within the cooldown",
+      );
+      return "recently_returned";
+    }
+
     if (input.ownerAgentId) {
       const recent = await countRecentEscalationsForOwner(input.issue.companyId, input.ownerAgentId);
       if (recent >= STRANDED_ESCALATION_MAX_PER_OWNER_PER_WINDOW) {
@@ -3064,11 +3077,280 @@ export function recoveryService(db: Db, deps: { enqueueWakeup: RecoveryWakeup })
     return updated;
   }
 
+  /**
+   * SYN-2951 asks 2 and 3 — the return path.
+   *
+   * `returnOwnerAgentId` was written on every stranded escalation and read by nothing: the schema
+   * recorded an intent to hand the work back and no code path acted on it. Combined with the
+   * ownership boundary (only the current assignee may move an issue), that made every escalation
+   * permanent, so an infrastructure outage became an irreversible org-chart mutation.
+   *
+   * This pass is the missing consumer. It only ever hands an issue BACK to the agent it was taken
+   * from — it never escalates, never picks a new owner, and never walks the `reportsTo` chain — so
+   * it cannot itself become a transfer and needs no fan-out cap.
+   *
+   * It is also the answer to ask 3. The escalation writes `status: "blocked"` while the sweep's own
+   * candidate query selects only `todo`/`in_progress`/`in_review`, so an escalated issue with no
+   * blocker edge was invisible to every triage path we have, including this sweep's. Rather than
+   * stop writing `blocked` — which would leave the issue a sweep candidate and escalate it again
+   * one rung further up the chain on the very next pass, an escalation ladder that is strictly
+   * worse — this pass selects exactly those `blocked` rows and makes them re-examinable.
+   *
+   * No wake is enqueued. Restoring the pre-strand status is enough to make the issue a candidate
+   * for the normal dispatch machinery again; enqueuing N wakes at the moment a fleet recovers would
+   * reproduce the same burst this ticket exists to stop, one layer down.
+   *
+   * The trigger is NOT "the original assignee is invokable". In the plain stranded case the
+   * assignee is invokable at escalation time — the sweep will not even look at an issue whose
+   * assignee is uninvokable — so invokability alone would hand the issue back to an agent whose
+   * runs are still failing, and the escalation sweep would take it away again on the same pass.
+   * The honest signal that the box came back is a SUCCEEDED heartbeat run for that agent after the
+   * escalation was recorded. That never fires for a genuinely stuck agent, so it preserves the
+   * retained negative control instead of quietly repealing it.
+   */
+  const STRANDED_RETURN_CANDIDATE_LIMIT = 500;
+
+  /**
+   * Belt-and-braces bound on return/escalate ping-pong: whatever the health signal says, an issue
+   * that was just handed back is off-limits to the escalation sweep for this long.
+   */
+  const STRANDED_RETURN_COOLDOWN_MS = 60 * 60 * 1000;
+
+  function readStrandedPreviousStatus(evidence: unknown): StrandedPreviousStatus | null {
+    const value = readNonEmptyString(parseObject(evidence).previousStatus);
+    return value === "todo" || value === "in_progress" || value === "in_review" ? value : null;
+  }
+
+  /** Proof the agent is healthy again, as opposed to merely still configured and enabled. */
+  async function hasSucceededRunSince(companyId: string, agentId: string, since: Date) {
+    const [row] = await db
+      .select({ id: heartbeatRuns.id })
+      .from(heartbeatRuns)
+      .where(
+        and(
+          eq(heartbeatRuns.companyId, companyId),
+          eq(heartbeatRuns.agentId, agentId),
+          eq(heartbeatRuns.status, "succeeded"),
+          gt(heartbeatRuns.startedAt, since),
+        ),
+      )
+      .limit(1);
+    return Boolean(row);
+  }
+
+  /**
+   * The escalation enqueues a status-only wake for the recovery owner, which becomes a queued run
+   * against this same issue. That run IS the escalation — not evidence the recovery owner took up
+   * the work — so it must not veto the return, or the return path is unreachable by construction.
+   * A run that has actually STARTED is a real handoff and does veto it, whoever queued it.
+   */
+  async function hasActiveExecutionPathBeyondRecoveryAction(
+    companyId: string,
+    issueId: string,
+    recoveryActionId: string,
+  ) {
+    const [run] = await db
+      .select({ id: heartbeatRuns.id })
+      .from(heartbeatRuns)
+      .where(
+        and(
+          eq(heartbeatRuns.companyId, companyId),
+          inArray(heartbeatRuns.status, [...EXECUTION_PATH_HEARTBEAT_RUN_STATUSES]),
+          sql`${heartbeatRuns.contextSnapshot} ->> 'issueId' = ${issueId}`,
+          or(
+            notInArray(heartbeatRuns.status, ["queued"]),
+            sql`coalesce(${heartbeatRuns.contextSnapshot} ->> 'recoveryActionId', '') <> ${recoveryActionId}`,
+          ),
+        ),
+      )
+      .limit(1);
+    if (run) return true;
+
+    const [deferredWake] = await db
+      .select({ id: agentWakeupRequests.id })
+      .from(agentWakeupRequests)
+      .where(
+        and(
+          eq(agentWakeupRequests.companyId, companyId),
+          eq(agentWakeupRequests.status, "deferred_issue_execution"),
+          sql`${agentWakeupRequests.payload} ->> 'issueId' = ${issueId}`,
+          sql`coalesce(${agentWakeupRequests.payload} ->> 'recoveryActionId', '') <> ${recoveryActionId}`,
+        ),
+      )
+      .limit(1);
+    return Boolean(deferredWake);
+  }
+
+  /** True when this issue was handed back within the cooldown, so it must not be re-escalated yet. */
+  async function wasRecentlyReturnedFromEscalation(companyId: string, issueId: string) {
+    const since = new Date(Date.now() - STRANDED_RETURN_COOLDOWN_MS);
+    const [row] = await db
+      .select({ id: issueRecoveryActions.id })
+      .from(issueRecoveryActions)
+      .where(
+        and(
+          eq(issueRecoveryActions.companyId, companyId),
+          eq(issueRecoveryActions.sourceIssueId, issueId),
+          eq(issueRecoveryActions.status, "resolved"),
+          eq(issueRecoveryActions.outcome, "restored"),
+          inArray(issueRecoveryActions.kind, STRANDED_RECOVERY_ACTION_KINDS),
+          gte(issueRecoveryActions.resolvedAt, since),
+        ),
+      )
+      .limit(1);
+    return Boolean(row);
+  }
+
+  async function returnEscalatedStrandedIssues() {
+    const outcome = { returned: 0, returnSkipped: 0, returnedIssueIds: [] as string[] };
+
+    const candidates = await db
+      .select({ issue: issues, action: issueRecoveryActions })
+      .from(issueRecoveryActions)
+      .innerJoin(issues, eq(issues.id, issueRecoveryActions.sourceIssueId))
+      .where(
+        and(
+          inArray(issueRecoveryActions.status, ["active", "escalated"]),
+          inArray(issueRecoveryActions.kind, STRANDED_RECOVERY_ACTION_KINDS),
+          isNotNull(issueRecoveryActions.returnOwnerAgentId),
+          eq(issues.status, "blocked"),
+          isNull(issues.assigneeUserId),
+        ),
+      )
+      .orderBy(asc(issueRecoveryActions.createdAt))
+      .limit(STRANDED_RETURN_CANDIDATE_LIMIT);
+
+    for (const { issue, action } of candidates) {
+      const returnOwnerAgentId = action.returnOwnerAgentId;
+      if (!returnOwnerAgentId) {
+        outcome.returnSkipped += 1;
+        continue;
+      }
+      // Ownership never actually moved (or has already been handed back): nothing to return.
+      if (returnOwnerAgentId === issue.assigneeAgentId) {
+        outcome.returnSkipped += 1;
+        continue;
+      }
+
+      // Do not return into a dead box — the returned issue would simply re-strand.
+      if ((await evaluateFleetOutage(issue.companyId)).outage) {
+        outcome.returnSkipped += 1;
+        continue;
+      }
+
+      const returnOwner = await getAgent(returnOwnerAgentId);
+      if (!returnOwner || returnOwner.companyId !== issue.companyId) {
+        outcome.returnSkipped += 1;
+        continue;
+      }
+      if (!(await isAgentInvokable(returnOwner))) {
+        outcome.returnSkipped += 1;
+        continue;
+      }
+      if (!(await hasSucceededRunSince(issue.companyId, returnOwnerAgentId, action.createdAt))) {
+        outcome.returnSkipped += 1;
+        continue;
+      }
+      const budgetBlock = await budgets.getInvocationBlock(issue.companyId, returnOwner.id, {
+        issueId: issue.id,
+        projectId: issue.projectId,
+      });
+      if (budgetBlock) {
+        outcome.returnSkipped += 1;
+        continue;
+      }
+
+      // The current recovery owner is actively working it — that is a real handoff, not an accident.
+      if (await hasActiveExecutionPathBeyondRecoveryAction(issue.companyId, issue.id, action.id)) {
+        outcome.returnSkipped += 1;
+        continue;
+      }
+      if (await isAutomaticRecoverySuppressedByPauseHold(db, issue.companyId, issue.id, treeControlSvc)) {
+        outcome.returnSkipped += 1;
+        continue;
+      }
+
+      // A real blocker edge makes `blocked` honest, so keep the status and return ownership only.
+      const blockerIds = await existingUnresolvedBlockerIssueIds(issue.companyId, issue.id);
+      const restoredStatus = blockerIds.length > 0
+        ? "blocked" as const
+        : readStrandedPreviousStatus(action.evidence) ?? "todo" as const;
+
+      const updated = await issuesSvc.update(issue.id, {
+        status: restoredStatus,
+        blockedByIssueIds: blockerIds,
+        assigneeAgentId: returnOwnerAgentId,
+      });
+      if (!updated) {
+        outcome.returnSkipped += 1;
+        continue;
+      }
+
+      await recoveryActionsSvc.resolveActiveForIssue({
+        companyId: issue.companyId,
+        sourceIssueId: issue.id,
+        actionId: action.id,
+        status: "resolved",
+        outcome: "restored",
+        resolutionNote:
+          `Returned to the original assignee: the recovery owner never took up the work and the original assignee is invokable again. Restored status \`${restoredStatus}\`.`,
+      });
+
+      const prefix = await getCompanyIssuePrefix(issue.companyId);
+      await issuesSvc.addComment(
+        issue.id,
+        [
+          "Paperclip returned this issue to its original assignee.",
+          "",
+          `- Returned to: ${agentUiLink(returnOwner, prefix)}`,
+          `- Recovery owner it was escalated to: \`${issue.assigneeAgentId ?? "board"}\``,
+          `- Restored status: \`${restoredStatus}\``,
+          `- Recovery action: \`${action.id}\` (resolved, outcome \`restored\`)`,
+          "",
+          "The escalation was recorded while no live execution path existed. The original assignee is invokable again and the recovery owner did not start work, so ownership is handed back rather than left transferred.",
+        ].join("\n"),
+        {},
+        { authorType: "system" },
+      );
+
+      await logActivity(db, {
+        companyId: issue.companyId,
+        actorType: "system",
+        actorId: "system",
+        agentId: null,
+        runId: null,
+        action: "issue.updated",
+        entityType: "issue",
+        entityId: issue.id,
+        details: {
+          identifier: issue.identifier,
+          status: restoredStatus,
+          previousStatus: "blocked",
+          source: "recovery.return_stranded_assigned_issue",
+          recoveryActionId: action.id,
+          recoveryCause: action.cause,
+          returnOwnerAgentId,
+          recoveryOwnerAgentId: issue.assigneeAgentId,
+          previousOwnerAgentId: action.previousOwnerAgentId,
+          blockerIssueIds: blockerIds,
+        },
+      });
+
+      outcome.returned += 1;
+      outcome.returnedIssueIds.push(issue.id);
+    }
+
+    return outcome;
+  }
+
   async function reconcileStrandedAssignedIssues() {
     // SYN-2951: one fleet-health verdict per company per sweep, not per candidate issue.
     fleetOutageMemo = new Map<string, Promise<FleetOutageVerdict>>();
     try {
-      return await runStrandedAssignedIssueReconcile();
+      // Return before escalating: an issue handed back this pass must not be re-escalated in it.
+      const returns = await returnEscalatedStrandedIssues();
+      const reconciled = await runStrandedAssignedIssueReconcile();
+      return { ...reconciled, ...returns };
     } finally {
       fleetOutageMemo = null;
     }

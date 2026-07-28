@@ -45,8 +45,35 @@ export type MigrationState =
       reason: "no-migration-journal-empty-db" | "no-migration-journal-non-empty-db" | "pending-migrations";
     };
 
+/**
+ * SYN-2971: postgres.js defaults `max` to 10. A `db.transaction()` callback holds
+ * one connection for its whole body, so any query issued through the pool-level
+ * handle while a transaction is open needs a SECOND connection — and at
+ * concurrency >= pool size, every connection is waiting for one that can never be
+ * freed. The fleet-wide outage on 2026-07-28 was exactly this: 10/10 connections
+ * `idle in transaction`, `wait_event = Client/ClientRead`, permanently.
+ *
+ * This bump is HEADROOM, NOT A FIX. The fix is to pass `tx` down every path
+ * reachable from inside a transaction (done for the heartbeat enqueue path, and
+ * guarded by heartbeat-nested-pool-acquisition.test.ts). Other services still
+ * carry unaudited candidates, so a larger pool raises the concurrency at which an
+ * unfixed path bites — it does not make one safe. A deadlock at 25 is as
+ * permanent as a deadlock at 10.
+ *
+ * Deliberately NOT setting `connect_timeout` as a "fail loudly" measure: it
+ * governs the TCP/startup handshake only (src/connection.js:77) and already
+ * defaults to 30s. When the pool is exhausted postgres.js does
+ * `queries.push(query)` (src/index.js:341) onto an unbounded, UNTIMED queue —
+ * there is no pool-acquire timeout in 3.4.9, so no timeout option can convert
+ * this hang into an error. Detection has to be external: sample
+ * `pg_stat_activity` for `state='idle in transaction'` approaching `max`.
+ */
+const DEFAULT_POOL_MAX = 25;
+
 export function createDb(url: string) {
-  const sql = postgres(url);
+  const configuredMax = Number.parseInt(process.env.PAPERCLIP_DB_POOL_MAX ?? "", 10);
+  const max = Number.isInteger(configuredMax) && configuredMax > 0 ? configuredMax : DEFAULT_POOL_MAX;
+  const sql = postgres(url, { max });
   return drizzlePg(sql, { schema });
 }
 

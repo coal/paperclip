@@ -1064,7 +1064,21 @@ export async function startServer(): Promise<StartedServer> {
       });
     }, backupIntervalMs);
   }
-  
+
+  // SYN-2903: the single retention hook. Trims the two large jsonb payloads on
+  // heartbeat_runs / heartbeat_run_events, and drives the plugin-log pruner,
+  // which shipped with no call sites and had therefore never run.
+  if (config.databaseRetentionEnabled) {
+    const { startDatabaseRetention } = await import("./services/db-retention.js");
+    logger.info(
+      { payloadRetentionDays: config.databasePayloadRetentionDays },
+      "Database payload retention enabled",
+    );
+    startDatabaseRetention(db, {
+      payloadRetentionDays: config.databasePayloadRetentionDays,
+    });
+  }
+
   // Wait for external adapters to finish loading before accepting requests.
   // Without this, adapter type validation (assertKnownAdapterType) would
   // reject valid external adapter types during the startup loading window.

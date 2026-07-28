@@ -69,6 +69,8 @@ export interface Config {
   databaseBackupIntervalMinutes: number;
   databaseBackupRetentionDays: number;
   databaseBackupDir: string;
+  databaseRetentionEnabled: boolean;
+  databasePayloadRetentionDays: number;
   serveUi: boolean;
   uiDevMiddleware: boolean;
   secretsProvider: SecretProvider;
@@ -265,6 +267,16 @@ export function loadConfig(): Config {
       fileDatabaseBackup?.dir ??
       resolveDefaultBackupDir(),
   );
+  // SYN-2903: payload retention for heartbeat_runs / heartbeat_run_events.
+  // Defaults on; 14 days matches the window Ra approved on that ticket.
+  const databaseRetentionEnabled =
+    process.env.PAPERCLIP_DB_RETENTION_ENABLED !== undefined
+      ? process.env.PAPERCLIP_DB_RETENTION_ENABLED === "true"
+      : true;
+  const databasePayloadRetentionDays = Math.max(
+    1,
+    Number(process.env.PAPERCLIP_DB_PAYLOAD_RETENTION_DAYS) || 14,
+  );
   const bindValidationErrors = validateConfiguredBindMode({
     deploymentMode,
     deploymentExposure,
@@ -307,6 +319,8 @@ export function loadConfig(): Config {
     databaseBackupIntervalMinutes,
     databaseBackupRetentionDays,
     databaseBackupDir,
+    databaseRetentionEnabled,
+    databasePayloadRetentionDays,
     serveUi:
       process.env.SERVE_UI !== undefined
         ? process.env.SERVE_UI === "true"

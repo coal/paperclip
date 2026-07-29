@@ -40,7 +40,28 @@ function jwtConfig() {
 
   return {
     secret,
-    ttlSeconds: parseNumber(process.env.PAPERCLIP_AGENT_JWT_TTL_SECONDS, 60 * 60),
+    // SYN-3016. This default is a HARD PRECONDITION of the SYN-2877 fail-closed
+    // fix in middleware/auth.ts, not an independent tuning knob — do not lower it
+    // back to 1h while that fix is in place.
+    //
+    // Before SYN-2877, a run whose token expired mid-heartbeat kept writing, as
+    // the board. After it, that write is a 401 AGENT_CREDENTIAL_UNRESOLVED — and
+    // there is no self-serve refresh, so the run also loses the ability to record
+    // its own closing comment or set its own issue disposition. Fixing the
+    // attribution without widening the window therefore converts a silent
+    // mis-attribution into a hard mid-run outage on exactly the longest runs.
+    //
+    // Measured at the control-plane DB over 14 days (5,599 completed runs):
+    //   p50 404s   p90 1,310s   p95 1,754s   p99 3,285s   max 10,080s
+    //   37 runs (0.66%, ~2.6/day) already exceed the old 3,600s default.
+    // The old default sat 9% above p99. 4h is 4.4x p99 and 1.43x the observed max.
+    //
+    // This is a percentile mitigation, NOT a guarantee: there is no run-lifetime
+    // ceiling anywhere in this codebase, so a long enough run still expires. The
+    // durable fix is to bind validity to the run's liveness (heartbeat_runs.status
+    // for claims.run_id) rather than to a wall clock, which also NARROWS the
+    // post-run window that raising the TTL widens (1h -> 4h). Tracked on SYN-2877.
+    ttlSeconds: parseNumber(process.env.PAPERCLIP_AGENT_JWT_TTL_SECONDS, 4 * 60 * 60),
     issuer: process.env.PAPERCLIP_AGENT_JWT_ISSUER ?? "paperclip",
     audience: process.env.PAPERCLIP_AGENT_JWT_AUDIENCE ?? "paperclip-api",
     // The control-plane instance this process belongs to. The live plane runs as

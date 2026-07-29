@@ -241,13 +241,34 @@ describe("agent local JWT", () => {
     expect(verifyLocalAgentJwt(legacyToken)).toBeNull();
   });
 
-  it("defaults TTL to 1h when PAPERCLIP_AGENT_JWT_TTL_SECONDS is unset", () => {
+  // SYN-3016. Was 60 * 60. Raised to 4h as a hard precondition of the SYN-2877
+  // fail-closed middleware: once an unresolvable Bearer 401s instead of silently
+  // becoming the board, a run that outlives its token can no longer write at all
+  // — including its own closing comment and issue disposition. Measured over 14
+  // days / 5,599 completed runs: p99 3,285s, max 10,080s, and 37 runs (0.66%)
+  // already exceeded the old 3,600s default, which sat just 9% above p99.
+  it("defaults TTL to 4h when PAPERCLIP_AGENT_JWT_TTL_SECONDS is unset", () => {
     delete process.env[ttlEnv];
     vi.setSystemTime(new Date("2026-01-01T00:00:00.000Z"));
     const token = createLocalAgentJwt("agent-1", "company-1", "claude_local", "run-1");
     const claims = verifyLocalAgentJwt(token!);
     expect(claims).not.toBeNull();
-    expect(claims!.exp - claims!.iat).toBe(60 * 60);
+    expect(claims!.exp - claims!.iat).toBe(4 * 60 * 60);
+  });
+
+  // The number above is only meaningful as a MARGIN over observed run duration.
+  // Pin the relationship as well as the literal, so lowering the default back
+  // toward the measured p99 fails here and not in production at minute 61.
+  it("keeps the default TTL clear of the measured p99 heartbeat duration", () => {
+    const MEASURED_P99_SECONDS = 3_285; // 14d window, 5,599 completed runs
+    const MEASURED_MAX_SECONDS = 10_080; // longest completed run in that window
+    delete process.env[ttlEnv];
+    vi.setSystemTime(new Date("2026-01-01T00:00:00.000Z"));
+    const token = createLocalAgentJwt("agent-1", "company-1", "claude_local", "run-1");
+    const claims = verifyLocalAgentJwt(token!);
+    const ttl = claims!.exp - claims!.iat;
+    expect(ttl).toBeGreaterThan(MEASURED_P99_SECONDS * 4);
+    expect(ttl).toBeGreaterThan(MEASURED_MAX_SECONDS);
   });
 
   // Helper: hand-craft a token signed with the raw master secret (legacy path).

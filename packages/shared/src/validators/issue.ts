@@ -462,6 +462,13 @@ export const updateIssueSchema = createIssueBaseSchema.omit({
   resume: z.boolean().optional(),
   interrupt: z.boolean().optional(),
   hiddenAt: z.string().datetime().nullable().optional(),
+  /**
+   * SYN-2792 escape hatch. The server refuses a `description` write that reproduces the
+   * truncated list preview and then diverges, because that shape can only come from a
+   * read-modify-write against `GET /companies/{id}/issues`. Set this when the tail loss
+   * is deliberate (e.g. an intentional rewrite that keeps the opening verbatim).
+   */
+  allowTruncatedDescriptionOverwrite: z.boolean().optional(),
 });
 
 export type UpdateIssue = z.infer<typeof updateIssueSchema>;

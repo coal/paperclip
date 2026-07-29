@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { asc, eq } from "drizzle-orm";
-import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { logger } from "../middleware/logger.js";
 import { sql } from "drizzle-orm";
 import {
   activityLog,
@@ -2267,6 +2268,128 @@ describeEmbeddedPostgres("issueService.list participantAgentId", () => {
 
     expect(result?.description).toHaveLength(1200);
     expect(result?.description?.endsWith("—")).toBe(true);
+  });
+
+  // SYN-2792
+  it("flags a truncated description preview and leaves a complete one unflagged", async () => {
+    const companyId = randomUUID();
+    const truncatedId = randomUUID();
+    const completeId = randomUUID();
+    const exactlyAtCapId = randomUUID();
+
+    await db.insert(companies).values({
+      id: companyId,
+      name: "Paperclip",
+      issuePrefix: `T${companyId.replace(/-/g, "").slice(0, 6).toUpperCase()}`,
+      requireBoardApprovalForNewAgents: false,
+    });
+
+    await db.insert(issues).values([
+      {
+        id: truncatedId,
+        companyId,
+        title: "Truncated",
+        description: "x".repeat(5_000),
+        status: "todo",
+        priority: "medium",
+      },
+      {
+        id: completeId,
+        companyId,
+        title: "Complete",
+        description: "short enough to survive",
+        status: "todo",
+        priority: "medium",
+      },
+      {
+        // The boundary the probe byte exists for: exactly at the cap is NOT truncated.
+        id: exactlyAtCapId,
+        companyId,
+        title: "Exactly at cap",
+        description: "y".repeat(1_200),
+        status: "todo",
+        priority: "medium",
+      },
+    ]);
+
+    const byId = new Map((await svc.list(companyId)).map((issue) => [issue.id, issue]));
+
+    expect(byId.get(truncatedId)?.description).toHaveLength(1200);
+    expect(byId.get(truncatedId)?.descriptionTruncated).toBe(true);
+    expect(byId.get(completeId)?.descriptionTruncated).toBe(false);
+    expect(byId.get(exactlyAtCapId)?.description).toHaveLength(1200);
+    expect(byId.get(exactlyAtCapId)?.descriptionTruncated).toBe(false);
+  });
+
+  // SYN-2792 — the write half. A 200 on this shape is the whole defect.
+  it("refuses a description write rebuilt from the truncated list preview", async () => {
+    const companyId = randomUUID();
+    const issueId = randomUUID();
+    const stored = `${"x".repeat(1_200)}TAIL ONLY GET /issues/{id} RETURNS`;
+
+    await db.insert(companies).values({
+      id: companyId,
+      name: "Paperclip",
+      issuePrefix: `T${companyId.replace(/-/g, "").slice(0, 6).toUpperCase()}`,
+      requireBoardApprovalForNewAgents: false,
+    });
+    await db.insert(issues).values({
+      id: issueId,
+      companyId,
+      title: "Long issue",
+      description: stored,
+      status: "todo",
+      priority: "medium",
+    });
+
+    const [listRow] = await svc.list(companyId);
+    const preview = listRow?.description ?? "";
+    expect(preview).toHaveLength(1200);
+
+    await expect(
+      svc.update(issueId, { description: `${preview}\n\n- [ ] appended acceptance line` }),
+    ).rejects.toMatchObject({ status: 409 });
+
+    // The stored value is untouched by the refused write.
+    expect((await svc.getById(issueId))?.description).toBe(stored);
+
+    const warn = vi.spyOn(logger, "warn").mockImplementation(() => undefined as never);
+    try {
+      // An edit built on the FULL value is accepted — NEGATIVE CONTROL for the log below:
+      // an ordinary accepted write must not warn, or "it warns" proves nothing.
+      const appended = `${stored}\n\n- [ ] appended acceptance line`;
+      await svc.update(issueId, { description: appended });
+      expect((await svc.getById(issueId))?.description).toBe(appended);
+      expect(
+        warn.mock.calls.filter(
+          ([ctx]) =>
+            (ctx as { reason?: string } | undefined)?.reason ===
+            "description_list_preview_writeback_overridden",
+        ),
+      ).toHaveLength(0);
+
+      // The escape hatch still allows a deliberate tail-losing rewrite — and is NOT silent.
+      const deliberate = `${appended.slice(0, 1_200)}\n\nrewritten on purpose`;
+      await svc.update(issueId, {
+        description: deliberate,
+        allowTruncatedDescriptionOverwrite: true,
+      });
+      expect((await svc.getById(issueId))?.description).toBe(deliberate);
+
+      const overrides = warn.mock.calls.filter(
+        ([ctx]) =>
+          (ctx as { reason?: string } | undefined)?.reason ===
+          "description_list_preview_writeback_overridden",
+      );
+      expect(overrides).toHaveLength(1);
+      expect(overrides[0]?.[0]).toMatchObject({
+        issueId,
+        storedLength: appended.length,
+        incomingLength: deliberate.length,
+      });
+    } finally {
+      warn.mockRestore();
+    }
   });
 });
 

@@ -442,6 +442,13 @@ type IssueWithLabels = IssueRow & {
   labels: IssueLabelRow[];
   labelIds: string[];
   watchdog?: IssueWatchdogSummary | null;
+  /**
+   * SYN-2792: true when the list serializer capped `description`. Present only on list
+   * responses; `GET /issues/{id}` always returns the whole field and never sets this.
+   * A caller that intends to write `description` back MUST re-read the single-issue
+   * endpoint when this is true.
+   */
+  descriptionTruncated?: boolean;
 };
 type IssueWithLabelsAndRun = IssueWithLabels & { activeRun: IssueActiveRunRow | null };
 type IssueUserCommentStats = {
@@ -605,8 +612,14 @@ function sameRunLock(checkoutRunId: string | null, actorRunId: string | null) {
 }
 
 export const TERMINAL_HEARTBEAT_RUN_STATUSES = new Set(["succeeded", "failed", "cancelled", "timed_out"]);
-const ISSUE_LIST_DESCRIPTION_MAX_CHARS = 1200;
+export const ISSUE_LIST_DESCRIPTION_MAX_CHARS = 1200;
 const ISSUE_LIST_DESCRIPTION_MAX_BYTES = ISSUE_LIST_DESCRIPTION_MAX_CHARS * 4;
+/**
+ * SYN-2792: fetch one byte past the cap so the decoder can tell "this value fit" from
+ * "this value was cut". Without the probe byte a description of exactly
+ * ISSUE_LIST_DESCRIPTION_MAX_BYTES bytes is indistinguishable from a longer one.
+ */
+const ISSUE_LIST_DESCRIPTION_PROBE_BYTES = ISSUE_LIST_DESCRIPTION_MAX_BYTES + 1;
 
 function escapeLikePattern(value: string): string {
   return value.replace(/[\\%_]/g, "\\$&");
@@ -635,9 +648,46 @@ function truncateByCodePoint(value: string, maxChars: number): string {
   return Array.from(value).slice(0, maxChars).join("");
 }
 
-function decodeDatabaseTextPreview(value: string | null | undefined, maxChars: number): string | null {
-  if (value == null) return null;
-  return truncateByCodePoint(Buffer.from(value, "base64").toString("utf8"), maxChars);
+export type DatabaseTextPreview = { text: string | null; truncated: boolean };
+
+/**
+ * SYN-2792: decode a base64 text preview AND report whether it is complete.
+ *
+ * The caller fetches ISSUE_LIST_DESCRIPTION_PROBE_BYTES (cap + 1) bytes, so any decoded
+ * value that exceeds either budget proves the stored value was longer. A trailing partial
+ * code point produced by the byte-level cut always lands past `maxChars` and is dropped
+ * by the code-point truncation below.
+ */
+function decodeDatabaseTextPreview(value: string | null | undefined, maxChars: number): DatabaseTextPreview {
+  if (value == null) return { text: null, truncated: false };
+  const buffer = Buffer.from(value, "base64");
+  const decoded = buffer.toString("utf8");
+  const truncated = buffer.byteLength > maxChars * 4 || Array.from(decoded).length > maxChars;
+  return { text: truncateByCodePoint(decoded, maxChars), truncated };
+}
+
+/**
+ * SYN-2792: refuse a description write that can only have come from a truncated list preview.
+ *
+ * `GET /companies/{id}/issues` caps `description`. The natural read-modify-write —
+ * `PATCH {description: listRow.description + addition}` — therefore writes the capped prefix
+ * back as the whole field and succeeds with a 200, destroying everything past the cap. That
+ * write has a signature: it reproduces the stored value's first ISSUE_LIST_DESCRIPTION_MAX_CHARS
+ * characters exactly and then diverges, on a stored value that is longer than the cap.
+ *
+ * A write that carries the WHOLE stored value forward (a genuine append or edit made from
+ * `GET /issues/{id}`) is not this shape and is always allowed.
+ */
+export function isListPreviewDescriptionWriteback(
+  previous: string | null | undefined,
+  next: string | null | undefined,
+): boolean {
+  if (typeof previous !== "string" || typeof next !== "string") return false;
+  const previousChars = Array.from(previous);
+  if (previousChars.length <= ISSUE_LIST_DESCRIPTION_MAX_CHARS) return false;
+  if (Array.from(next).length < ISSUE_LIST_DESCRIPTION_MAX_CHARS) return false;
+  if (next.startsWith(previous)) return false;
+  return next.startsWith(previousChars.slice(0, ISSUE_LIST_DESCRIPTION_MAX_CHARS).join(""));
 }
 
 function appendAcceptanceCriteriaToDescription(description: string | null | undefined, acceptanceCriteria: string[] | undefined) {
@@ -2343,7 +2393,7 @@ const issueListSelect = {
       ELSE encode(
         substring(
           convert_to(${issues.description}, current_setting('server_encoding'))
-          FROM 1 FOR ${ISSUE_LIST_DESCRIPTION_MAX_BYTES}
+          FROM 1 FOR ${ISSUE_LIST_DESCRIPTION_PROBE_BYTES}
         ),
         'base64'
       )
@@ -3407,10 +3457,10 @@ async function listBlockedInboxIssues(
     .from(issues)
     .where(and(...conditions))
     .orderBy(desc(issueCanonicalLastActivityAtExpr(companyId)), desc(issues.updatedAt), desc(issues.id)))
-    .map((row: any) => ({
-      ...row,
-      description: decodeDatabaseTextPreview(row.description, ISSUE_LIST_DESCRIPTION_MAX_CHARS),
-    }));
+    .map((row: any) => {
+      const preview = decodeDatabaseTextPreview(row.description, ISSUE_LIST_DESCRIPTION_MAX_CHARS);
+      return { ...row, description: preview.text, descriptionTruncated: preview.truncated };
+    });
   const withLabels = await withIssueLabels(dbOrTx, rows);
   const withRuns = withActiveRuns(withLabels, await activeRunMapForIssues(dbOrTx, withLabels));
   if (withRuns.length === 0) return [];
@@ -4673,10 +4723,10 @@ export function issueService(db: Db) {
       const pageQuery = offset > 0
         ? (limit === undefined ? baseQuery.offset(offset) : baseQuery.limit(limit).offset(offset))
         : (limit === undefined ? baseQuery : baseQuery.limit(limit));
-      const rows = (await pageQuery).map((row) => ({
-        ...row,
-        description: decodeDatabaseTextPreview(row.description, ISSUE_LIST_DESCRIPTION_MAX_CHARS),
-      }));
+      const rows = (await pageQuery).map((row) => {
+        const preview = decodeDatabaseTextPreview(row.description, ISSUE_LIST_DESCRIPTION_MAX_CHARS);
+        return { ...row, description: preview.text, descriptionTruncated: preview.truncated };
+      });
       const withLabels = await withIssueLabels(db, rows);
       const runMap = await activeRunMapForIssues(db, withLabels);
       const withRuns = withActiveRuns(withLabels, runMap);
@@ -6115,6 +6165,7 @@ export function issueService(db: Db) {
         blockedByIssueIds?: string[];
         actorAgentId?: string | null;
         actorUserId?: string | null;
+        allowTruncatedDescriptionOverwrite?: boolean;
       },
       dbOrTx: any = db,
     ) => {
@@ -6130,8 +6181,47 @@ export function issueService(db: Db) {
         blockedByIssueIds,
         actorAgentId,
         actorUserId,
+        allowTruncatedDescriptionOverwrite,
         ...issueData
       } = data;
+
+      // SYN-2792 — a list-preview writeback destroys everything past the list cap and returns 200.
+      if (
+        issueData.description !== undefined &&
+        isListPreviewDescriptionWriteback(existing.description, issueData.description)
+      ) {
+        const storedLength = existing.description?.length ?? 0;
+        const incomingLength = issueData.description?.length ?? 0;
+        if (allowTruncatedDescriptionOverwrite !== true) {
+          throw conflict(
+            "Refusing a description write that reproduces the truncated list preview. " +
+              `GET /api/companies/{companyId}/issues caps description at ${ISSUE_LIST_DESCRIPTION_MAX_CHARS} characters; ` +
+              "re-read the full value with GET /api/issues/{id} and rebuild the edit from that. " +
+              "Set allowTruncatedDescriptionOverwrite=true if the tail loss is intended.",
+            {
+              reason: "description_list_preview_writeback",
+              storedLength,
+              incomingLength,
+              listPreviewMaxChars: ISSUE_LIST_DESCRIPTION_MAX_CHARS,
+            },
+          );
+        }
+        // The escape hatch is deliberate, so it must never be silent — a suppressed guard that
+        // leaves no record is the same defect one layer down.
+        logger.warn(
+          {
+            issueId: id,
+            reason: "description_list_preview_writeback_overridden",
+            actorAgentId: actorAgentId ?? undefined,
+            actorUserId: actorUserId ?? undefined,
+            storedLength,
+            incomingLength,
+            droppedChars: Math.max(0, storedLength - incomingLength),
+            listPreviewMaxChars: ISSUE_LIST_DESCRIPTION_MAX_CHARS,
+          },
+          "allowTruncatedDescriptionOverwrite suppressed the SYN-2792 description writeback guard",
+        );
+      }
       const isolatedWorkspacesEnabled = (await instanceSettings.getExperimental()).enableIsolatedWorkspaces;
       if (!isolatedWorkspacesEnabled) {
         delete issueData.executionWorkspaceId;

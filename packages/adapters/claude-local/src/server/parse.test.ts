@@ -328,6 +328,65 @@ describe("extractClaudeRetryNotBefore", () => {
       extractClaudeRetryNotBefore({ errorMessage: "Overloaded. Try again later." }, new Date()),
     ).toBeNull();
   });
+
+  // SYN-2250. The weekly-cap refusal ran 1,849 times across 2026-07-13..07-28 and
+  // produced a null retry hint every time, so the scheduler fell back to the
+  // generic transient backoff and re-fired at a MEASURED MEDIAN OF 8.6s against a
+  // blocker that was structurally dead for five days.
+  describe("weekly usage cap (SYN-2250)", () => {
+    // Verbatim from heartbeat_runs — note "weekly limit ·", NOT "weekly limit reached".
+    const OBSERVED_RESULT_TEXT =
+      "You've hit your weekly limit · resets Jul 18 at 10am (America/Denver)";
+    // Verbatim shape of the sibling stdout event. resetsAt 1784390400 === 2026-07-18T16:00:00Z.
+    const OBSERVED_STDOUT =
+      '{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","resetsAt":1784390400,' +
+      '"rateLimitType":"seven_day","overageStatus":"rejected","overageDisabledReason":"out_of_credits",' +
+      '"isUsingOverage":false}}';
+
+    it("reads the structured resetsAt epoch off stdout", () => {
+      const now = new Date("2026-07-13T12:29:19.361Z");
+      const extracted = extractClaudeRetryNotBefore({ stdout: OBSERVED_STDOUT }, now);
+      expect(extracted?.toISOString()).toBe("2026-07-18T16:00:00.000Z");
+    });
+
+    it("parses the observed prose when no structured event is present", () => {
+      const now = new Date("2026-07-13T12:29:19.361Z");
+      const extracted = extractClaudeRetryNotBefore({ errorMessage: OBSERVED_RESULT_TEXT }, now);
+      // Jul 18 10:00 America/Denver (MDT, UTC-6).
+      expect(extracted?.toISOString()).toBe("2026-07-18T16:00:00.000Z");
+    });
+
+    it("defers by days, not by the ~1min generic transient backoff", () => {
+      const now = new Date("2026-07-13T12:29:19.361Z");
+      const extracted = extractClaudeRetryNotBefore(
+        { errorMessage: OBSERVED_RESULT_TEXT, stdout: OBSERVED_STDOUT },
+        now,
+      );
+      const deferMs = (extracted?.getTime() ?? 0) - now.getTime();
+      expect(deferMs).toBeGreaterThan(4 * 24 * 60 * 60 * 1000);
+    });
+
+    it("ignores an absurd epoch rather than parking the agent forever", () => {
+      const now = new Date("2026-07-13T12:29:19.361Z");
+      const extracted = extractClaudeRetryNotBefore(
+        { stdout: '{"type":"rate_limit_event","rate_limit_info":{"resetsAt":4102444800}}' },
+        now,
+      );
+      expect(extracted).toBeNull();
+    });
+
+    it("ignores an already-elapsed epoch", () => {
+      const now = new Date("2026-07-20T00:00:00.000Z");
+      const extracted = extractClaudeRetryNotBefore({ stdout: OBSERVED_STDOUT }, now);
+      expect(extracted).toBeNull();
+    });
+
+    it("still classifies the refusal as transient upstream", () => {
+      expect(
+        isClaudeTransientUpstreamError({ errorMessage: OBSERVED_RESULT_TEXT, stdout: OBSERVED_STDOUT }),
+      ).toBe(true);
+    });
+  });
 });
 
 describe("isClaudeCompletedDirtyResult (SYN-2891)", () => {

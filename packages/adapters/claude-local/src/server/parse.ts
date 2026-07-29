@@ -12,8 +12,30 @@ const URL_RE = /(https?:\/\/[^\s'"`<>()[\]{};,!?]+[^\s'"`<>()[\]{};,!.?:]+)/gi;
 
 const CLAUDE_TRANSIENT_UPSTREAM_RE =
   /(?:rate[-\s]?limit(?:ed)?|rate_limit_error|too\s+many\s+requests|\b429\b|overloaded(?:_error)?|server\s+overloaded|service\s+unavailable|\b503\b|\b529\b|high\s+demand|try\s+again\s+later|temporarily\s+unavailable|throttl(?:ed|ing)|throttlingexception|servicequotaexceededexception|out\s+of\s+extra\s+usage|extra\s+usage\b|claude\s+usage\s+limit\s+reached|5[-\s]?hour\s+limit\s+reached|weekly\s+limit\s+reached|usage\s+limit\s+reached|usage\s+cap\s+reached)/i;
+// SYN-2250: the wording that actually shipped for the weekly cap is
+//   "You've hit your weekly limit · resets Jul 18 at 10am (America/Denver)"
+// i.e. "weekly limit" WITHOUT "reached". All 1,849 occurrences measured in
+// heartbeat_runs (2026-07-13..07-28) use that form and none use "... reached",
+// so the old alternation never matched a single real weekly-cap refusal.
 const CLAUDE_EXTRA_USAGE_RESET_RE =
-  /(?:out\s+of\s+extra\s+usage|extra\s+usage|usage\s+limit\s+reached|usage\s+cap\s+reached|5[-\s]?hour\s+limit\s+reached|weekly\s+limit\s+reached|claude\s+usage\s+limit\s+reached)[\s\S]{0,80}?\bresets?\s+(?:at\s+)?([^\n()]+?)(?:\s*\(([^)]+)\))?(?:[.!]|\n|$)/i;
+  /(?:out\s+of\s+extra\s+usage|extra\s+usage|usage\s+(?:limit|cap)\s+reached|(?:hit\s+(?:your\s+)?)?(?:5[-\s]?hour|weekly)\s+limit(?:\s+reached)?|claude\s+usage\s+limit\s+reached)[\s\S]{0,80}?\bresets?\s+(?:at\s+)?([^\n()]+?)(?:\s*\(([^)]+)\))?(?:[.!·]|\n|$)/i;
+
+// SYN-2250: the CLI also emits a machine-readable event on the same stream:
+//   {"type":"rate_limit_event","rate_limit_info":{"status":"rejected",
+//    "resetsAt":1784390400,"rateLimitType":"seven_day",...}}
+// `resetsAt` is a unix epoch and is unambiguous — no prose, no timezone, no
+// locale. Prefer it over any text parse. Seconds and milliseconds both appear
+// in the wild, so accept either and disambiguate by magnitude.
+const CLAUDE_RATE_LIMIT_RESETS_AT_RE = /"resets_?At"\s*:\s*(\d{9,14})\b/i;
+
+// A reset hint further out than this is treated as unparseable rather than
+// obeyed, so a malformed/absurd epoch can never park an agent indefinitely.
+const CLAUDE_MAX_RESET_DEFER_MS = 14 * 24 * 60 * 60 * 1000;
+
+const CLAUDE_RESET_DATE_PREFIX_RE =
+  /^(?:on\s+)?(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?\s+(\d{1,2})(?:\s*,\s*(\d{4}))?\s*(?:at\s+)?/i;
+
+const CLAUDE_MONTHS = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"];
 
 export function parseClaudeStreamJson(stdout: string) {
   let sessionId: string | null = null;
@@ -392,9 +414,48 @@ function nextClockTimeInTimeZone(input: {
   return retryAt;
 }
 
+// SYN-2250: authoritative path. Reads the structured `resetsAt` epoch the CLI
+// puts on stdout alongside the refusal, so a multi-day cap defers correctly
+// without any prose or timezone parsing.
+function parseClaudeRateLimitResetEpoch(haystack: string, now: Date): Date | null {
+  const match = haystack.match(CLAUDE_RATE_LIMIT_RESETS_AT_RE);
+  if (!match) return null;
+
+  const raw = Number.parseInt(match[1] ?? "", 10);
+  if (!Number.isFinite(raw) || raw <= 0) return null;
+
+  // <= 1e11 is seconds (year ~5138 in s, ~1973 in ms); above that it is ms.
+  const ms = raw <= 100_000_000_000 ? raw * 1000 : raw;
+  const resetAt = new Date(ms);
+  if (Number.isNaN(resetAt.getTime())) return null;
+
+  // Already elapsed -> nothing to defer to; let the caller fall back.
+  if (resetAt.getTime() <= now.getTime()) return null;
+  if (resetAt.getTime() - now.getTime() > CLAUDE_MAX_RESET_DEFER_MS) return null;
+
+  return resetAt;
+}
+
+// SYN-2250: the weekly message carries a DATE as well as a clock time
+// ("Jul 18 at 10am"). The clock regex is anchored, so a leading date phrase
+// made the whole parse fail. Strip it, keep it, and resolve against it.
+function parseClaudeResetDatePrefix(normalized: string, now: Date) {
+  const match = normalized.match(CLAUDE_RESET_DATE_PREFIX_RE);
+  if (!match) return { rest: normalized, month: null as number | null, day: null as number | null, year: null as number | null };
+
+  const month = CLAUDE_MONTHS.indexOf((match[1] ?? "").slice(0, 3).toLowerCase());
+  const day = Number.parseInt(match[2] ?? "", 10);
+  if (month < 0 || !Number.isInteger(day) || day < 1 || day > 31) {
+    return { rest: normalized, month: null, day: null, year: null };
+  }
+  const year = match[3] ? Number.parseInt(match[3], 10) : null;
+  return { rest: normalized.slice(match[0].length).trim(), month, day, year: Number.isInteger(year) ? year : null };
+}
+
 function parseClaudeResetClockTime(clockText: string, now: Date, timeZoneHint?: string | null): Date | null {
   const normalized = clockText.trim().replace(/\s+/g, " ");
-  const match = normalized.match(/^(\d{1,2})(?::(\d{2}))?\s*([ap])\.?\s*m\.?/i);
+  const dated = parseClaudeResetDatePrefix(normalized, now);
+  const match = dated.rest.match(/^(\d{1,2})(?::(\d{2}))?\s*([ap])\.?\s*m\.?/i);
   if (!match) return null;
 
   const hour12 = Number.parseInt(match[1] ?? "", 10);
@@ -412,7 +473,7 @@ function parseClaudeResetClockTime(clockText: string, now: Date, timeZoneHint?: 
       minute,
       timeZoneHint,
     });
-    if (explicitRetryAt) return explicitRetryAt;
+    if (explicitRetryAt) return advanceToResetDate(explicitRetryAt, dated, now, timeZoneHint);
   }
 
   const retryAt = new Date(now);
@@ -420,7 +481,40 @@ function parseClaudeResetClockTime(clockText: string, now: Date, timeZoneHint?: 
   if (retryAt.getTime() <= now.getTime()) {
     retryAt.setDate(retryAt.getDate() + 1);
   }
-  return retryAt;
+  return advanceToResetDate(retryAt, dated, now, null);
+}
+
+// SYN-2250: the clock-time resolvers only ever land on the next occurrence of a
+// clock time, i.e. within 24h. When the message named an explicit calendar date
+// ("Jul 18 at 10am") that is days out, walk forward whole days until the
+// rendered date matches. Bounded by CLAUDE_MAX_RESET_DEFER_MS so a bad date can
+// never park an agent indefinitely.
+function advanceToResetDate(
+  candidate: Date,
+  dated: { month: number | null; day: number | null; year: number | null },
+  now: Date,
+  timeZone: string | null,
+): Date | null {
+  if (dated.month === null || dated.day === null) return candidate;
+
+  const renderedDate = (date: Date) => {
+    if (timeZone) {
+      const parts = readTimeZoneParts(date, timeZone);
+      return { month: parts.month, day: parts.day, year: parts.year };
+    }
+    return { month: date.getMonth() + 1, day: date.getDate(), year: date.getFullYear() };
+  };
+
+  const cursor = new Date(candidate);
+  for (let step = 0; step <= 400; step += 1) {
+    const at = renderedDate(cursor);
+    if (at.month === dated.month + 1 && at.day === dated.day && (dated.year === null || at.year === dated.year)) {
+      return cursor.getTime() - now.getTime() > CLAUDE_MAX_RESET_DEFER_MS ? null : cursor;
+    }
+    if (cursor.getTime() - now.getTime() > CLAUDE_MAX_RESET_DEFER_MS) return null;
+    cursor.setUTCDate(cursor.getUTCDate() + 1);
+  }
+  return null;
 }
 
 export function extractClaudeRetryNotBefore(
@@ -433,6 +527,13 @@ export function extractClaudeRetryNotBefore(
   now = new Date(),
 ): Date | null {
   const haystack = buildClaudeTransientHaystack(input);
+
+  // SYN-2250: prefer the structured `resetsAt` epoch the CLI emits on the same
+  // stream. Prose is a fallback only — it is locale/wording-dependent and every
+  // real weekly-cap refusal measured (1,849 of them) failed the text parse.
+  const structured = parseClaudeRateLimitResetEpoch(haystack, now);
+  if (structured) return structured;
+
   const match = haystack.match(CLAUDE_EXTRA_USAGE_RESET_RE);
   if (!match) return null;
   return parseClaudeResetClockTime(match[1] ?? "", now, match[2]);

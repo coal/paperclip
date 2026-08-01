@@ -1,0 +1,42 @@
+-- SYN-2903 (scope item 2): index the heartbeat_runs -> agent_wakeup_requests
+-- foreign key, so wakeup retention can delete at all.
+--
+-- `heartbeat_runs.wakeup_request_id` is a FK onto `agent_wakeup_requests.id` and
+-- has never had a supporting index. Nothing noticed, because nothing has ever
+-- deleted from the parent table: SYN-2903 established that none of the three
+-- largest tables has any retention at all. The first DELETE is what finds it.
+--
+-- Without an index, Postgres validates the constraint with a per-row probe of
+-- `heartbeat_runs`, and with no index that probe is a sequential scan. It does
+-- not show up where you look for it: EXPLAIN ANALYZE does not attribute trigger
+-- time to plan nodes, so the plan reads as fast while the statement is not.
+-- Measured on the live control plane (649,130 wakeup rows, 20,853 runs), one
+-- 2,000-row retention batch, inside a rolled-back transaction:
+--
+--   without this index   plan node 63.9 ms, Execution Time 5,751.925 ms
+--   with this index      plan node   ~9 ms, Execution Time    54.084 ms
+--
+-- ~106x. The 90x gap between the plan node and the execution time in the first
+-- row is the FK trigger and nothing else. Extrapolated over the 347,418 rows
+-- currently eligible for deletion that is ~17 minutes of continuous DB work
+-- against ~9.4 seconds.
+--
+-- This is the same defect class as 0136 one table over, and it is worth naming
+-- because it has now happened twice on this ticket: replacing an unconditional
+-- operation with a conditional or destructive one moves cost into a lookup that
+-- was never on a hot path before, and that lookup needs its own index. 0136 was
+-- an INSERT becoming a coalesce; this is a table gaining its first DELETE.
+--
+-- The index is independently worth having: an unindexed FK makes *every* future
+-- delete on `agent_wakeup_requests` slow, and it sits in the exact subsystem
+-- SYN-2836 was investigating for control-plane latency.
+--
+-- Built WITHOUT CONCURRENTLY for the same reason as 0136: drizzle applies
+-- migrations inside a transaction and CREATE INDEX CONCURRENTLY cannot run in
+-- one, which is why no migration in this repo uses it. `heartbeat_runs` is 20,853
+-- rows here — three orders of magnitude smaller than the table 0136 indexed at a
+-- measured 446 ms — and the lock is taken at startup before the server accepts
+-- requests.
+CREATE INDEX IF NOT EXISTS "heartbeat_runs_wakeup_request_id_idx"
+	ON "heartbeat_runs" USING btree ("wakeup_request_id");--> statement-breakpoint
+ANALYZE "heartbeat_runs";

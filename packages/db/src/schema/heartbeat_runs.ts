@@ -84,5 +84,10 @@ export const heartbeatRuns = pgTable(
       table.status,
       table.processStartedAt,
     ),
+    // SYN-2903: supports the FK onto agent_wakeup_requests. Without it, deleting
+    // a wakeup row validates the constraint with a per-row sequential scan of
+    // this table: one 2,000-row retention batch measured 5,751 ms without this
+    // index and 54 ms with it. See migration 0137.
+    wakeupRequestIdIdx: index("heartbeat_runs_wakeup_request_id_idx").on(table.wakeupRequestId),
   }),
 );

@@ -87,6 +87,10 @@ When you are creating a plan file in the repository itself, new plan documents b
 6. Attach inspectable generated artifacts.
 When your task produces a user-inspectable deliverable file, follow the Paperclip skill's "Generated Artifacts and Work Products" workflow before final disposition. In this repo, prefer the self-contained skill helper at `skills/paperclip/scripts/paperclip-upload-artifact.sh` so the file is available through the Paperclip API, create/update an artifact work product when the file is the deliverable, link the uploaded artifact in the final issue comment, and then set status. Do not rely on local filesystem paths as the only access path. If an important file intentionally remains workspace-only, create/update a work product with `metadata.resourceRef.kind: "workspace_file"` and a workspace-relative path, then name that work product and path in the final comment. Treat browse/search as a fallback for recovering workspace files, not the preferred deliverable path. See `doc/AGENT-ARTIFACTS.md` for details and `.mp4`/`.webm` examples.
 
+7. Use `~/synova` for local git work outside the managed workspace system.
+Paperclip's managed workspaces and projects (`resolveDefaultAgentWorkspaceDir`, `resolveManagedProjectWorkspaceDir` in `packages/shared/src/home-paths.ts`) already resolve under `PAPERCLIP_HOME`, which is `~/.paperclip` — itself a symlink to the large secondary volume. That path needs no changes and should not be reconfigured per task.
+But ad hoc `git clone` / `git worktree add` done directly via shell commands — for code review, PR verification, one-off checks, or anything else outside the managed workspace system — must not default to `/tmp` or directly under `$HOME`. The boot volume is small and has filled repeatedly from exactly this pattern. Create these under `~/synova` instead (also a symlink to the large secondary volume), e.g. `~/synova/<ticket-or-purpose>`. Clean up when your task finishes; if you can't guarantee cleanup, still put it under `~/synova` so it's off the boot volume.
+
 ## 6. Database Change Workflow
 
 When changing data model:

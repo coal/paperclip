@@ -21,15 +21,21 @@ import {
 import { RECOVERY_ORIGIN_KINDS } from "./recovery/origins.js";
 
 export const PRODUCTIVITY_REVIEW_ORIGIN_KIND = RECOVERY_ORIGIN_KINDS.issueProductivityReview;
-export const DEFAULT_PRODUCTIVITY_REVIEW_NO_COMMENT_STREAK_RUNS = 10;
-export const DEFAULT_PRODUCTIVITY_REVIEW_LONG_ACTIVE_HOURS = 6;
-export const DEFAULT_PRODUCTIVITY_REVIEW_HIGH_CHURN_HOURLY = 10;
-export const DEFAULT_PRODUCTIVITY_REVIEW_HIGH_CHURN_SIX_HOURS = 30;
+// SYN board-hygiene tuning (Cole's ruling 2026-07-14): raise the anti-spam
+// thresholds so a transient anomaly (e.g. the 2026-07-13 disk outage that made
+// every agent look stuck and produced 47 review tickets in 48min) can't burst
+// the board, and honor PRODUCTIVITY_REVIEW_* env overrides so future tuning is
+// config, not code. `Number(undefined)` -> NaN -> falls back to the raised value.
+const envInt = (name: string, fallback: number) => Number(process.env[name]) || fallback;
+export const DEFAULT_PRODUCTIVITY_REVIEW_NO_COMMENT_STREAK_RUNS = envInt("PRODUCTIVITY_REVIEW_NO_COMMENT_STREAK_RUNS", 30);
+export const DEFAULT_PRODUCTIVITY_REVIEW_LONG_ACTIVE_HOURS = envInt("PRODUCTIVITY_REVIEW_LONG_ACTIVE_HOURS", 12);
+export const DEFAULT_PRODUCTIVITY_REVIEW_HIGH_CHURN_HOURLY = envInt("PRODUCTIVITY_REVIEW_HIGH_CHURN_HOURLY", 40);
+export const DEFAULT_PRODUCTIVITY_REVIEW_HIGH_CHURN_SIX_HOURS = envInt("PRODUCTIVITY_REVIEW_HIGH_CHURN_SIX_HOURS", 120);
 export const DEFAULT_PRODUCTIVITY_REVIEW_RESOLVED_SNOOZE_MS = 6 * 60 * 60 * 1000;
 export const DEFAULT_PRODUCTIVITY_REVIEW_REFRESH_INTERVAL_MS = 60 * 60 * 1000;
 export const DEFAULT_PRODUCTIVITY_REVIEW_MAX_REFRESH_COMMENTS = 3;
 export const DEFAULT_PRODUCTIVITY_REVIEW_CREATION_WINDOW_MS = 24 * 60 * 60 * 1000;
-export const DEFAULT_PRODUCTIVITY_REVIEW_MAX_CREATIONS_PER_WINDOW = 3;
+export const DEFAULT_PRODUCTIVITY_REVIEW_MAX_CREATIONS_PER_WINDOW = envInt("PRODUCTIVITY_REVIEW_MAX_CREATIONS_PER_WINDOW", 1);
 
 const TERMINAL_RUN_STATUSES = ["succeeded", "failed", "cancelled", "timed_out"] as const;
 const ACTIVE_RUN_STATUSES = ["queued", "running", "scheduled_retry"] as const;

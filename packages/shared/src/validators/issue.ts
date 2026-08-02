@@ -469,6 +469,14 @@ export const updateIssueSchema = createIssueBaseSchema.omit({
    * is deliberate (e.g. an intentional rewrite that keeps the opening verbatim).
    */
   allowTruncatedDescriptionOverwrite: z.boolean().optional(),
+  /**
+   * SYN-2792 escape hatch, execution fields. The server refuses a write that clears
+   * `executionPolicy`, `executionState` or `executionWorkspaceSettings` from a non-null
+   * stored value, because `GET /companies/{id}/issues` reports all three as `null` for
+   * every issue and a read-modify-write against it produces exactly that shape. Set this
+   * when the clear is deliberate.
+   */
+  allowExecutionFieldClear: z.boolean().optional(),
 });
 
 export type UpdateIssue = z.infer<typeof updateIssueSchema>;

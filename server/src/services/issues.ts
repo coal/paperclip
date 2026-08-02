@@ -690,6 +690,45 @@ export function isListPreviewDescriptionWriteback(
   return next.startsWith(previousChars.slice(0, ISSUE_LIST_DESCRIPTION_MAX_CHARS).join(""));
 }
 
+/**
+ * SYN-2792 (residual): the three execution columns the list serializer hard-nulls.
+ *
+ * `issueListSelect` projects `executionPolicy`, `executionState` and
+ * `executionWorkspaceSettings` as literal `null` rather than omitting them, so a list row
+ * asserts "this issue has no execution policy" for every issue, including the ones that do.
+ * The natural read-modify-write — `PATCH {...listRow, status: "todo"}` — then writes that
+ * `null` over a live value and returns 200.
+ *
+ * This is strictly worse than the description case it sits beside: description loses its
+ * TAIL, these lose EVERYTHING. `executionState.monitor` is one of the five paths that make
+ * `in_review` a legitimate disposition, so nulling it removes an issue's only dispatch path
+ * and leaves every field on the row reading healthy.
+ */
+export const EXECUTION_LIST_OMITTED_FIELDS = [
+  "executionPolicy",
+  "executionState",
+  "executionWorkspaceSettings",
+] as const;
+
+export type ExecutionListOmittedField = (typeof EXECUTION_LIST_OMITTED_FIELDS)[number];
+
+/**
+ * SYN-2792 (residual): report which execution fields a write would clear.
+ *
+ * The destructive shape is `stored non-null -> incoming null`. A deliberate clear has the
+ * same shape, which is why this reports rather than decides: the caller distinguishes the
+ * two with an explicit flag. Absent (`undefined`) is never a clear — an omitted key leaves
+ * the stored value alone, which is exactly the behaviour a list-row spread should have had.
+ */
+export function executionFieldsClearedByWrite(
+  previous: Record<string, unknown>,
+  next: Record<string, unknown>,
+): ExecutionListOmittedField[] {
+  return EXECUTION_LIST_OMITTED_FIELDS.filter(
+    (field) => next[field] === null && previous[field] != null,
+  );
+}
+
 function appendAcceptanceCriteriaToDescription(description: string | null | undefined, acceptanceCriteria: string[] | undefined) {
   const criteria = (acceptanceCriteria ?? []).map((item) => item.trim()).filter(Boolean);
   if (criteria.length === 0) return description ?? null;
@@ -2420,8 +2459,14 @@ const issueListSelect = {
   requestDepth: issues.requestDepth,
   billingCode: issues.billingCode,
   assigneeAdapterOverrides: issues.assigneeAdapterOverrides,
+  // SYN-2792 (residual): these three are omitted from the list payload for size, but they are
+  // projected as literal `null`, which is a claim about the issue rather than about the payload.
+  // The `has*` booleans below carry the fact the `null` destroys — cheap (no JSONB is read) and
+  // additive, so a caller can tell "not loaded here" from "genuinely absent" without an N+1 GET.
   executionPolicy: sql<null>`null`,
   executionState: sql<null>`null`,
+  hasExecutionPolicy: sql<boolean>`${issues.executionPolicy} is not null`,
+  hasExecutionState: sql<boolean>`${issues.executionState} is not null`,
   monitorNextCheckAt: issues.monitorNextCheckAt,
   monitorWakeRequestedAt: issues.monitorWakeRequestedAt,
   monitorLastTriggeredAt: issues.monitorLastTriggeredAt,
@@ -2431,6 +2476,7 @@ const issueListSelect = {
   executionWorkspaceId: issues.executionWorkspaceId,
   executionWorkspacePreference: issues.executionWorkspacePreference,
   executionWorkspaceSettings: sql<null>`null`,
+  hasExecutionWorkspaceSettings: sql<boolean>`${issues.executionWorkspaceSettings} is not null`,
   sourceTrust: issues.sourceTrust,
   startedAt: issues.startedAt,
   completedAt: issues.completedAt,
@@ -6166,6 +6212,7 @@ export function issueService(db: Db) {
         actorAgentId?: string | null;
         actorUserId?: string | null;
         allowTruncatedDescriptionOverwrite?: boolean;
+        allowExecutionFieldClear?: boolean;
       },
       dbOrTx: any = db,
     ) => {
@@ -6182,8 +6229,43 @@ export function issueService(db: Db) {
         actorAgentId,
         actorUserId,
         allowTruncatedDescriptionOverwrite,
+        allowExecutionFieldClear,
         ...issueData
       } = data;
+
+      // SYN-2792 (residual) — the list serializer hands every caller `executionPolicy: null`,
+      // `executionState: null` and `executionWorkspaceSettings: null` regardless of what is
+      // stored, so a read-modify-write against the list clears all three and returns 200.
+      // Unlike the description case this is TOTAL loss, and `executionState.monitor` is a
+      // dispatch path — clearing it makes an issue dark while every field still reads healthy.
+      const clearedExecutionFields = executionFieldsClearedByWrite(existing, issueData);
+      if (clearedExecutionFields.length > 0) {
+        if (allowExecutionFieldClear !== true) {
+          throw conflict(
+            `Refusing a write that clears ${clearedExecutionFields.join(", ")}. ` +
+              "GET /api/companies/{companyId}/issues does not load these fields and reports them as null, " +
+              "so this shape is what a read-modify-write against the list produces. " +
+              "Omit the keys to leave them untouched, re-read the real values with GET /api/issues/{id}, " +
+              "or set allowExecutionFieldClear=true if the clear is intended.",
+            {
+              reason: "execution_field_list_null_writeback",
+              clearedFields: clearedExecutionFields,
+            },
+          );
+        }
+        // Same rule as the description hatch: a suppressed guard that leaves no record is the
+        // same defect one layer down.
+        logger.warn(
+          {
+            issueId: id,
+            reason: "execution_field_list_null_writeback_overridden",
+            actorAgentId: actorAgentId ?? undefined,
+            actorUserId: actorUserId ?? undefined,
+            clearedFields: clearedExecutionFields,
+          },
+          "allowExecutionFieldClear suppressed the SYN-2792 execution-field clear guard",
+        );
+      }
 
       // SYN-2792 — a list-preview writeback destroys everything past the list cap and returns 200.
       if (

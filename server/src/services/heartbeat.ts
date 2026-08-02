@@ -12978,6 +12978,10 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
             {
               status: "todo",
               executionState: null,
+              // SYN-2792 (residual): this clear is deliberate — reopening a deferred comment
+              // wake discards the prior execution state on purpose. Declared explicitly so the
+              // guard can refuse the accidental list-writeback shape without refusing this.
+              allowExecutionFieldClear: true,
             },
             tx,
           );

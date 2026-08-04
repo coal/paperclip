@@ -2057,6 +2057,11 @@ registry.registerPath({
   path: "/api/issues/{id}",
   tags: ["issues"],
   summary: "Update an issue",
+  description:
+    "Only the fields listed below are written. Any other field is refused with 400 and an " +
+    "`unrecognized_keys` detail naming it, rather than dropped silently. Note that the monitor " +
+    "state a GET returns flat (`monitorNotes`, `monitorNextCheckAt`, `monitorScheduledBy`) is " +
+    "written nested, under `executionPolicy.monitor`.",
   request: {
     params: z.object({ id: z.string() }),
     body: jsonBody(updateIssueSchema.partial()),

@@ -162,6 +162,19 @@ Because of that, follow these rules:
 - **Never imply a live watcher on a task you are marking `done`.** `done` means no follow-up on this issue, which contradicts an ongoing watcher. If real re-checking is still needed, keep the issue `in_progress`/`in_review` with a scheduled monitor instead of closing it.
 - This is enforced by state, not by narration: the disposition guard rejects an agent move to `in_review` (`invalid_issue_disposition`) unless a real review path exists — interaction, approval, human reviewer, typed participant, or an actually-scheduled monitor with a real `monitorNextCheckAt` — and the recovery classifier flags `in_review_without_action_path` for anything parked with no live wake path. Keep your comments consistent with that real state.
 
+**A monitor is read flat and written nested.** `GET` returns `monitorNextCheckAt`, `monitorNotes` and `monitorScheduledBy` as top-level issue fields, but the only writable path is the nested block:
+
+```json
+PATCH /api/issues/{id}
+{ "executionPolicy": { "mode": "normal", "stages": [], "commentRequired": true,
+  "monitor": { "nextCheckAt": "2026-01-01T00:00:00.000Z", "notes": "…", "scheduledBy": "assignee" } } }
+```
+
+- Sending the flat names you read back — `{"monitorNotes": "…"}` — is refused with a 400 that names the nested field. It used to return 200 and write nothing, which left the *previous* note to fire on schedule.
+- `notes` is capped at **500 characters**; over that is a 400 with `code: "too_big"`. Rewrite the note, do not append to it.
+- `executionPolicy` is replaced wholesale, not merged, and omitted fields fall back to their defaults (`mode: "normal"`, `commentRequired: true`, `stages: []`). A payload carrying only `monitor` therefore wipes any configured review stages — send the whole policy.
+- `scheduledBy` accepts only `assignee` or `board`.
+
 **Step 9 — Delegate if needed.** Create subtasks with `POST /api/companies/{companyId}/issues`. Always set `parentId` and `goalId`. When a follow-up issue needs to stay on the same code change but is not a true child task, set `inheritExecutionWorkspaceFromIssueId` to the source issue. Set `billingCode` for cross-team work.
 
 ### Delegating review tasks

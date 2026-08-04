@@ -203,9 +203,78 @@ import { externalObjectService } from "../services/external-objects.js";
 import { deliverAgentUnblockNotification } from "../services/routable-blocked.js";
 
 const MAX_ISSUE_COMMENT_LIMIT = 500;
-const updateIssueRouteSchema = updateIssueSchema.extend({
+const updateIssueBodySchema = updateIssueSchema.extend({
   interrupt: z.boolean().optional(),
 });
+
+/**
+ * Read-field/write-field asymmetry, spelled out (SYN-3161).
+ *
+ * `GET /api/issues/{id}` returns the monitor state as flat `monitorNotes` / `monitorNextCheckAt` /
+ * `monitorScheduledBy` columns, but the only writable path is nested under `executionPolicy.monitor`.
+ * Callers reach for the names they can see. Naming them here turns the 400 into an instruction —
+ * a refusal that does not name the shape that works just gets retried verbatim.
+ */
+const ISSUE_UPDATE_FIELD_HINTS: Record<string, string> = {
+  monitorNotes: "executionPolicy.monitor.notes (a string of at most 500 characters, or null)",
+  monitorNextCheckAt: "executionPolicy.monitor.nextCheckAt (an ISO-8601 datetime)",
+  monitorScheduledBy: "executionPolicy.monitor.scheduledBy (\"assignee\" or \"board\")",
+  monitorKind: "executionPolicy.monitor.kind",
+  monitorServiceName: "executionPolicy.monitor.serviceName",
+  monitorExternalRef: "executionPolicy.monitor.externalRef",
+  monitorTimeoutAt: "executionPolicy.monitor.timeoutAt",
+  monitorMaxAttempts: "executionPolicy.monitor.maxAttempts",
+  monitorRecoveryPolicy: "executionPolicy.monitor.recoveryPolicy",
+  monitorAttemptCount: "read-only; it is maintained by the monitor scheduler",
+  monitorLastTriggeredAt: "read-only; it is maintained by the monitor scheduler",
+  monitorWakeRequestedAt: "read-only; it is maintained by the monitor scheduler",
+  executionState: "read-only; it is derived from executionPolicy and run activity",
+};
+
+const UPDATE_ISSUE_ACCEPTED_FIELDS = new Set(Object.keys(updateIssueBodySchema.shape));
+
+function describeUnrecognizedIssueUpdateFields(keys: string[]) {
+  const plural = keys.length > 1;
+  const hints = keys
+    .filter((key) => key in ISSUE_UPDATE_FIELD_HINTS)
+    .map((key) => `"${key}" -> ${ISSUE_UPDATE_FIELD_HINTS[key]}`);
+  const base =
+    `Unrecognized ${plural ? "fields" : "field"} on issue update: ${keys.join(", ")}. ` +
+    `PATCH /api/issues/{id} writes only the fields it declares; ${plural ? "these were" : "this was"} not written.`;
+  return hints.length > 0 ? `${base} Use ${hints.join("; ")}.` : base;
+}
+
+/**
+ * Refuse a field this route does not write instead of dropping it (SYN-3161).
+ *
+ * `validate()` does `req.body = schema.parse(req.body)` and a zod object strips unknown keys by
+ * default, so `{"monitorNotes": "..."}` returned HTTP 200 with the full issue echoed back and wrote
+ * nothing. Monitors are the fleet's continuation mechanism, so the *previous* note then fired on
+ * schedule and delivered stale wake instructions with full confidence — worse than a dropped write,
+ * because the failure direction is "your continuation path is armed" when it is not, and the echoed
+ * issue body is long enough that the unchanged value is not noticeable.
+ *
+ * The strictness lives on the route schema rather than on the shared `updateIssueSchema`, which is
+ * also merged into the MCP tool surface and re-exported to the CLI and the OpenAPI document. This is
+ * the surface where the silent drop was measured; widening it is a separate, larger blast radius.
+ *
+ * The `passthrough().superRefine().pipe()` shape is load-bearing: a `.strict()` on
+ * `updateIssueBodySchema` would report the same keys, but `.superRefine()` on it would not — the
+ * unknown keys are already gone by the time a refinement on a stripping object runs.
+ */
+const updateIssueRouteSchema = z
+  .object({})
+  .passthrough()
+  .superRefine((body, ctx) => {
+    const unrecognized = Object.keys(body).filter((key) => !UPDATE_ISSUE_ACCEPTED_FIELDS.has(key));
+    if (unrecognized.length === 0) return;
+    ctx.addIssue({
+      code: z.ZodIssueCode.unrecognized_keys,
+      keys: unrecognized,
+      message: describeUnrecognizedIssueUpdateFields(unrecognized),
+    });
+  })
+  .pipe(updateIssueBodySchema);
 
 function prefersMinimalIssueUpdateResponse(req: Request) {
   return (req.get("Prefer") ?? "")

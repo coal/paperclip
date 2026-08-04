@@ -882,4 +882,170 @@ describe("issue execution policy routes", () => {
       }),
     );
   });
+
+  // SYN-3161. `PATCH /api/issues/{id}` stripped a field it does not write and answered 200, so a
+  // caller that reached for the flat name `GET` returns walked away believing its wake instructions
+  // were armed. They were not — the *previous* note fired on schedule instead. The verification
+  // standard for this class is therefore never "the PATCH returned 200": every arm below either
+  // re-reads the value or asserts the write never reached the service.
+  describe("unrecognized issue update fields (SYN-3161)", () => {
+    const issueId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+    const agentId = "33333333-3333-4333-8333-333333333333";
+    const armedAt = new Date("2026-12-01T12:00:00.000Z");
+
+    function armedIssue() {
+      return {
+        id: issueId,
+        companyId: "company-1",
+        status: "in_progress",
+        assigneeAgentId: agentId,
+        assigneeUserId: null,
+        createdByUserId: "local-board",
+        identifier: "PAP-3161",
+        title: "Armed monitor",
+        executionPolicy: {
+          mode: "normal",
+          commentRequired: true,
+          stages: [],
+          monitor: { nextCheckAt: armedAt.toISOString(), notes: "Stale note", scheduledBy: "assignee" },
+        },
+        executionState: null,
+        monitorAttemptCount: 0,
+        monitorNextCheckAt: armedAt,
+        monitorLastTriggeredAt: null,
+        monitorNotes: "Stale note",
+        monitorScheduledBy: "assignee",
+      };
+    }
+
+    function mockArmedIssue() {
+      const issue = armedIssue();
+      mockIssueService.getById.mockResolvedValue(issue);
+      mockIssueService.update.mockImplementation(async (_id: string, patch: Record<string, unknown>) => ({
+        ...issue,
+        ...patch,
+        updatedAt: new Date(),
+      }));
+      return issue;
+    }
+
+    function asAgent() {
+      return createApp({ type: "agent", agentId, companyId: "company-1", runId: "run-1" });
+    }
+
+    function unrecognizedDetail(body: { details?: Array<{ code: string; keys?: string[]; message: string }> }) {
+      return body.details?.find((detail) => detail.code === "unrecognized_keys");
+    }
+
+    it("refuses a top-level monitorNotes write and names the writable route", async () => {
+      mockArmedIssue();
+
+      const res = await request(await asAgent())
+        .patch(`/api/issues/${issueId}`)
+        .send({ monitorNotes: "Amended wake instructions", monitorNextCheckAt: "2026-12-02T12:00:00.000Z" });
+
+      expect(res.status).toBe(400);
+      const detail = unrecognizedDetail(res.body);
+      expect(detail?.keys).toEqual(["monitorNotes", "monitorNextCheckAt"]);
+      // A refusal that does not name the shape that works just gets retried verbatim.
+      expect(detail?.message).toContain("executionPolicy.monitor.notes");
+      expect(detail?.message).toContain("executionPolicy.monitor.nextCheckAt");
+      // The pre-fix path reached the service with the field already stripped and wrote nothing.
+      expect(mockIssueService.update).not.toHaveBeenCalled();
+    });
+
+    it("refuses a misspelled field without inventing a route for it", async () => {
+      mockArmedIssue();
+
+      const res = await request(await asAgent())
+        .patch(`/api/issues/${issueId}`)
+        .send({ moniturNotes: "Typo" });
+
+      expect(res.status).toBe(400);
+      const detail = unrecognizedDetail(res.body);
+      expect(detail?.keys).toEqual(["moniturNotes"]);
+      expect(detail?.message).toContain("moniturNotes");
+      // Negative control on the hint table: an unknown name must not be told to use a monitor field.
+      expect(detail?.message).not.toContain("executionPolicy.monitor");
+      expect(mockIssueService.update).not.toHaveBeenCalled();
+    });
+
+    it("writes the nested monitor note through, and reads the new text back", async () => {
+      mockArmedIssue();
+
+      const res = await request(await asAgent())
+        .patch(`/api/issues/${issueId}`)
+        .send({
+          executionPolicy: {
+            mode: "normal",
+            commentRequired: true,
+            stages: [],
+            monitor: {
+              nextCheckAt: "2026-12-02T12:00:00.000Z",
+              notes: "Amended wake instructions",
+              scheduledBy: "assignee",
+            },
+          },
+        });
+
+      expect(res.status).toBe(200);
+      expect(mockIssueService.update).toHaveBeenCalledWith(
+        issueId,
+        expect.objectContaining({
+          monitorNotes: "Amended wake instructions",
+          monitorNextCheckAt: new Date("2026-12-02T12:00:00.000Z"),
+        }),
+      );
+      // Read-back, not status code: the stale note must be gone from what the route hands back.
+      expect(res.body.monitorNotes).toBe("Amended wake instructions");
+      expect(res.body.monitorNotes).not.toBe("Stale note");
+    });
+
+    it("still accepts an ordinary update, so the guard is not a blanket 400", async () => {
+      mockArmedIssue();
+
+      const res = await request(await asAgent())
+        .patch(`/api/issues/${issueId}`)
+        .send({ priority: "high" });
+
+      expect(res.status).toBe(200);
+      expect(mockIssueService.update).toHaveBeenCalledWith(issueId, expect.objectContaining({ priority: "high" }));
+    });
+
+    it("pins the 500-character notes cap the refusal message advertises", async () => {
+      mockArmedIssue();
+
+      const atCap = await request(await asAgent())
+        .patch(`/api/issues/${issueId}`)
+        .send({
+          executionPolicy: {
+            monitor: { nextCheckAt: "2026-12-02T12:00:00.000Z", notes: "x".repeat(500), scheduledBy: "assignee" },
+          },
+        });
+      expect(atCap.status).toBe(200);
+
+      mockIssueService.update.mockClear();
+      const overCap = await request(await asAgent())
+        .patch(`/api/issues/${issueId}`)
+        .send({
+          executionPolicy: {
+            monitor: { nextCheckAt: "2026-12-02T12:00:00.000Z", notes: "x".repeat(501), scheduledBy: "assignee" },
+          },
+        });
+      expect(overCap.status).toBe(400);
+      expect(overCap.body.details).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({ code: "too_big", path: ["executionPolicy", "monitor", "notes"] }),
+        ]),
+      );
+      expect(mockIssueService.update).not.toHaveBeenCalled();
+
+      // The hint text quotes 500. If the schema cap ever moves, the two arms above move with it and
+      // this assertion is what stops the advertised number from drifting away from the enforced one.
+      const hinted = await request(await asAgent())
+        .patch(`/api/issues/${issueId}`)
+        .send({ monitorNotes: "n/a" });
+      expect(unrecognizedDetail(hinted.body)?.message).toContain("500 characters");
+    });
+  });
 });

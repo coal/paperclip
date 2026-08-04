@@ -401,6 +401,63 @@ describe("issue execution policy routes", () => {
     );
   });
 
+  it("rejects a flat monitor payload instead of silently disarming the row (SYN-3188)", async () => {
+    const armedAt = new Date("2026-12-01T12:00:00.000Z");
+    const issue = {
+      id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+      companyId: "company-1",
+      status: "in_progress",
+      assigneeAgentId: "33333333-3333-4333-8333-333333333333",
+      assigneeUserId: null,
+      createdByUserId: "local-board",
+      identifier: "PAP-3188",
+      title: "Armed monitor",
+      executionPolicy: {
+        mode: "normal",
+        commentRequired: true,
+        stages: [],
+        monitor: { nextCheckAt: armedAt.toISOString(), notes: "Original note", scheduledBy: "assignee" },
+      },
+      executionState: null,
+      monitorAttemptCount: 0,
+      monitorNextCheckAt: armedAt,
+      monitorLastTriggeredAt: null,
+      monitorNotes: "Original note",
+      monitorScheduledBy: "assignee",
+    };
+    mockIssueService.getById.mockResolvedValue(issue);
+    mockIssueService.update.mockImplementation(async (_id: string, patch: Record<string, unknown>) => ({
+      ...issue,
+      ...patch,
+      updatedAt: new Date(),
+    }));
+
+    const res = await request(await createApp({
+      type: "agent",
+      agentId: "33333333-3333-4333-8333-333333333333",
+      companyId: "company-1",
+      runId: "run-1",
+    }))
+      .patch("/api/issues/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa")
+      .send({
+        executionPolicy: {
+          monitorNextCheckAt: "2026-12-02T12:00:00.000Z",
+          monitorNotes: "Amended note",
+        },
+      });
+
+    // 400 is what validate() + the error handler already return for every schema violation.
+    expect(res.status).toBe(400);
+    const unrecognized = (res.body.details as Array<{ code: string; keys?: string[]; message: string }>).find(
+      (detail) => detail.code === "unrecognized_keys",
+    );
+    expect(unrecognized?.keys).toEqual(["monitorNextCheckAt", "monitorNotes"]);
+    // The refusal has to name the shape that works, or the caller just retries the same payload.
+    expect(unrecognized?.message).toMatch(/"monitor":\{"nextCheckAt"/);
+    // The row must be untouched: the pre-fix path returned 200 and wrote monitorNextCheckAt: null.
+    expect(mockIssueService.update).not.toHaveBeenCalled();
+  });
+
   it("allows board-authored in_review repair updates without a review path", async () => {
     const issue = {
       id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",

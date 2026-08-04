@@ -183,7 +183,7 @@ export const issueExecutionStageSchema = z.object({
   participants: z.array(issueExecutionStageParticipantSchema).default([]),
 });
 
-export const issueExecutionMonitorPolicySchema = z.object({
+const issueExecutionMonitorPolicyShape = {
   nextCheckAt: z.string().datetime(),
   notes: z.string().max(500).optional().nullable().default(null),
   scheduledBy: z.enum(ISSUE_MONITOR_SCHEDULED_BY).optional().default("assignee"),
@@ -193,15 +193,50 @@ export const issueExecutionMonitorPolicySchema = z.object({
   timeoutAt: z.string().datetime().optional().nullable().default(null),
   maxAttempts: z.number().int().positive().max(100).optional().nullable().default(null),
   recoveryPolicy: z.enum(ISSUE_EXECUTION_MONITOR_RECOVERY_POLICIES).optional().nullable().default(null),
-});
+};
 
-export const issueExecutionPolicySchema = z.object({
+const UNRECOGNIZED_MONITOR_FIELD_MESSAGE =
+  "Unrecognized monitor field. Monitor fields are nextCheckAt, notes, scheduledBy, kind, serviceName, externalRef, timeoutAt, maxAttempts and recoveryPolicy.";
+
+const UNRECOGNIZED_EXECUTION_POLICY_FIELD_MESSAGE =
+  'Unrecognized execution policy field. Monitor fields are nested under "monitor" — ' +
+  '{"monitor":{"nextCheckAt":"2026-01-01T00:00:00.000Z","notes":"…"}}. The flat ' +
+  "monitorNextCheckAt/monitorNotes shape the issue row reads back is not accepted on write.";
+
+export const issueExecutionMonitorPolicySchema = z
+  .object(issueExecutionMonitorPolicyShape)
+  .strict(UNRECOGNIZED_MONITOR_FIELD_MESSAGE);
+
+const issueExecutionPolicyShape = {
   mode: z.enum(ISSUE_EXECUTION_POLICY_MODES).optional().default("normal"),
   commentRequired: z.boolean().optional().default(true),
   stages: z.array(issueExecutionStageSchema).default([]),
   monitor: issueExecutionMonitorPolicySchema.optional().nullable(),
   reviewPreset: lowTrustReviewPresetPolicySchema.optional(),
   authorizationPolicy: trustAuthorizationPolicySchema.optional(),
+};
+
+/**
+ * Request-facing, and deliberately strict: an unrecognized field is refused rather than stripped.
+ *
+ * Stripping is what made SYN-3188 silent. `validate()` replaces `req.body` with the parsed result,
+ * so a payload using the flat monitor keys the issue row *reads* back — `{monitorNextCheckAt,
+ * monitorNotes}` — arrived at the handler as an empty policy. That normalized to `null`, which is
+ * the same value the caller sends to *remove* a monitor, so an armed row was disarmed and answered
+ * HTTP 200. Nothing downstream could tell the two apart, because by then they were the same object.
+ */
+export const issueExecutionPolicySchema = z
+  .object(issueExecutionPolicyShape)
+  .strict(UNRECOGNIZED_EXECUTION_POLICY_FIELD_MESSAGE);
+
+/**
+ * Storage-facing counterpart, deliberately lenient. A policy written by a NEWER server has to stay
+ * readable after a rollback, so unknown fields are stripped here rather than bricking the row.
+ * Use this only for values read back out of the database, never for caller input.
+ */
+export const storedIssueExecutionPolicySchema = z.object({
+  ...issueExecutionPolicyShape,
+  monitor: z.object(issueExecutionMonitorPolicyShape).optional().nullable(),
 });
 
 export const issueExecutionMonitorStateSchema = z.object({

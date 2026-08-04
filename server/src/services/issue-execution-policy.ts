@@ -10,7 +10,7 @@ import type {
   IssueExecutionState,
   IssueMonitorScheduledBy,
 } from "@paperclipai/shared";
-import { issueExecutionPolicySchema, issueExecutionStateSchema } from "@paperclipai/shared";
+import { issueExecutionStateSchema, storedIssueExecutionPolicySchema } from "@paperclipai/shared";
 import { unprocessable } from "../errors.js";
 
 type AssigneeLike = {
@@ -336,9 +336,72 @@ export function setIssueExecutionPolicyMonitorScheduledBy(
   };
 }
 
+const KNOWN_EXECUTION_POLICY_FIELDS = new Set([
+  "mode",
+  "commentRequired",
+  "stages",
+  "monitor",
+  "reviewPreset",
+  "authorizationPolicy",
+]);
+
+const KNOWN_EXECUTION_MONITOR_FIELDS = new Set([
+  "nextCheckAt",
+  "notes",
+  "scheduledBy",
+  "kind",
+  "serviceName",
+  "externalRef",
+  "timeoutAt",
+  "maxAttempts",
+  "recoveryPolicy",
+]);
+
+const MONITOR_SHAPE_HINT =
+  'Monitor fields are nested under "monitor" — {"monitor":{"nextCheckAt":"2026-01-01T00:00:00.000Z","notes":"…"}}. ' +
+  "The flat monitorNextCheckAt/monitorNotes shape the issue row reads back is not accepted on write.";
+
+function unknownFieldsIn(value: unknown, known: Set<string>): string[] {
+  if (value == null || typeof value !== "object" || Array.isArray(value)) return [];
+  return Object.keys(value as Record<string, unknown>).filter((field) => !known.has(field));
+}
+
+function assertRequestedExecutionPolicyFields(input: unknown): void {
+  if (input == null || typeof input !== "object" || Array.isArray(input)) return;
+  const policy = input as Record<string, unknown>;
+  const unknownPolicyFields = unknownFieldsIn(policy, KNOWN_EXECUTION_POLICY_FIELDS);
+  if (unknownPolicyFields.length > 0) {
+    throw unprocessable(`Unknown execution policy field(s): ${unknownPolicyFields.join(", ")}. ${MONITOR_SHAPE_HINT}`, {
+      unknownFields: unknownPolicyFields,
+    });
+  }
+  const unknownMonitorFields = unknownFieldsIn(policy.monitor, KNOWN_EXECUTION_MONITOR_FIELDS);
+  if (unknownMonitorFields.length > 0) {
+    throw unprocessable(`Unknown execution policy monitor field(s): ${unknownMonitorFields.join(", ")}.`, {
+      unknownFields: unknownMonitorFields.map((field) => `monitor.${field}`),
+    });
+  }
+}
+
+/**
+ * Normalize an execution policy supplied by a CALLER, as opposed to one read back from storage.
+ *
+ * Unknown fields are rejected here instead of being stripped. The schema strips by default, so a
+ * payload using the flat monitor keys the issue row *reads* back — `{monitorNextCheckAt,
+ * monitorNotes}` — parsed cleanly into an empty policy, normalized to `null`, and from there was
+ * indistinguishable from "the caller asked to remove the monitor": HTTP 200, nothing written, and
+ * an armed row silently disarmed (SYN-3188). Reads keep going through
+ * `normalizeIssueExecutionPolicy`, which keeps stripping, so a policy written by a newer server
+ * stays readable after a rollback.
+ */
+export function normalizeRequestedIssueExecutionPolicy(input: unknown): IssueExecutionPolicy | null {
+  assertRequestedExecutionPolicyFields(input);
+  return normalizeIssueExecutionPolicy(input);
+}
+
 export function normalizeIssueExecutionPolicy(input: unknown): IssueExecutionPolicy | null {
   if (input == null) return null;
-  const parsed = issueExecutionPolicySchema.safeParse(input);
+  const parsed = storedIssueExecutionPolicySchema.safeParse(input);
   if (!parsed.success) {
     throw unprocessable("Invalid execution policy", parsed.error.flatten());
   }

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { applyIssueExecutionPolicyTransition, normalizeIssueExecutionPolicy, parseIssueExecutionState } from "../services/issue-execution-policy.ts";
+import { applyIssueExecutionPolicyTransition, normalizeIssueExecutionPolicy, normalizeRequestedIssueExecutionPolicy, parseIssueExecutionState } from "../services/issue-execution-policy.ts";
 import type { IssueExecutionPolicy, IssueExecutionState } from "@paperclipai/shared";
 
 const coderAgentId = "11111111-1111-4111-8111-111111111111";
@@ -131,6 +131,72 @@ describe("normalizeIssueExecutionPolicy", () => {
         externalRef: "[redacted]",
       },
     });
+  });
+
+  it("still strips unknown fields on the read path, so a policy from a newer server survives a rollback", () => {
+    expect(
+      normalizeIssueExecutionPolicy({
+        stages: [],
+        monitor: { nextCheckAt: "2026-04-11T12:30:00.000Z" },
+        somePolicyFieldFromTheFuture: { enabled: true },
+      }),
+    ).toMatchObject({ monitor: { nextCheckAt: "2026-04-11T12:30:00.000Z" } });
+  });
+
+  it("normalizes an unrecognised policy to null - the stripping that made SYN-3188 look like a clear", () => {
+    expect(
+      normalizeIssueExecutionPolicy({
+        monitorNextCheckAt: "2026-04-11T12:30:00.000Z",
+        monitorNotes: "Check deployment",
+      }),
+    ).toBeNull();
+  });
+});
+
+describe("normalizeRequestedIssueExecutionPolicy (SYN-3188)", () => {
+  it("rejects the flat monitor shape instead of normalizing it to a monitor clear", () => {
+    expect(() =>
+      normalizeRequestedIssueExecutionPolicy({
+        monitorNextCheckAt: "2026-04-11T12:30:00.000Z",
+        monitorNotes: "Check deployment",
+      }),
+    ).toThrow(/Unknown execution policy field\(s\): monitorNextCheckAt, monitorNotes/);
+  });
+
+  it("rejects an unwrapped monitor, which a monitor-prefix-only check would miss", () => {
+    expect(() =>
+      normalizeRequestedIssueExecutionPolicy({
+        nextCheckAt: "2026-04-11T12:30:00.000Z",
+        notes: "Check deployment",
+      }),
+    ).toThrow(/Unknown execution policy field\(s\): nextCheckAt, notes/);
+  });
+
+  it("names the nested shape in the error, so one 422 is enough to correct the call", () => {
+    expect(() => normalizeRequestedIssueExecutionPolicy({ monitorNextCheckAt: "2026-04-11T12:30:00.000Z" })).toThrow(
+      /"monitor":\{"nextCheckAt"/,
+    );
+  });
+
+  it("rejects a misspelled field inside monitor rather than silently dropping it", () => {
+    expect(() =>
+      normalizeRequestedIssueExecutionPolicy({
+        monitor: { nextCheckAt: "2026-04-11T12:30:00.000Z", note: "Check deployment" },
+      }),
+    ).toThrow(/Unknown execution policy monitor field\(s\): note/);
+  });
+
+  it("accepts the correct nested shape unchanged", () => {
+    const requested = {
+      stages: [],
+      monitor: { nextCheckAt: "2026-04-11T12:30:00.000Z", notes: "Check deployment", maxAttempts: 8 },
+    };
+    expect(normalizeRequestedIssueExecutionPolicy(requested)).toEqual(normalizeIssueExecutionPolicy(requested));
+  });
+
+  it("still accepts an explicit clear - the guard must not block a deliberate disarm", () => {
+    expect(normalizeRequestedIssueExecutionPolicy(null)).toBeNull();
+    expect(normalizeRequestedIssueExecutionPolicy({ stages: [], monitor: null })).toBeNull();
   });
 });
 

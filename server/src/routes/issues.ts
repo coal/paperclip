@@ -161,6 +161,7 @@ import {
 import {
   applyIssueExecutionPolicyTransition,
   normalizeIssueExecutionPolicy,
+  normalizeRequestedIssueExecutionPolicy,
   parseIssueExecutionState,
   redactIssueMonitorExternalRef,
   setIssueExecutionPolicyMonitorScheduledBy,
@@ -6382,7 +6383,7 @@ export function issueRoutes(
     await assertIssueEnvironmentSelection(companyId, createBody.executionWorkspaceSettings?.environmentId);
 
     const executionPolicy = applyActorMonitorScheduledBy(
-      normalizeIssueExecutionPolicy(createBody.executionPolicy),
+      normalizeRequestedIssueExecutionPolicy(createBody.executionPolicy),
       actor.actorType,
     );
     await assertCanManageIssueMonitor(access, req, companyId, createBody.assigneeAgentId ?? null, Boolean(executionPolicy?.monitor));
@@ -6552,7 +6553,7 @@ export function issueRoutes(
       ? await findCurrentSerializedWatchdogChild(parent)
       : null;
     const executionPolicy = applyActorMonitorScheduledBy(
-      normalizeIssueExecutionPolicy(createBody.executionPolicy),
+      normalizeRequestedIssueExecutionPolicy(createBody.executionPolicy),
       actor.actorType,
     );
     await assertCanManageIssueMonitor(access, req, parent.companyId, createBody.assigneeAgentId ?? null, Boolean(executionPolicy?.monitor));
@@ -6732,7 +6733,7 @@ export function issueRoutes(
     const normalizedChildren = [];
     for (const child of requestedChildren) {
       const executionPolicy = applyActorMonitorScheduledBy(
-        normalizeIssueExecutionPolicy(child.executionPolicy),
+        normalizeRequestedIssueExecutionPolicy(child.executionPolicy),
         actor.actorType,
       );
       await assertCanManageIssueMonitor(access, req, sourceIssue.companyId, child.assigneeAgentId ?? null, Boolean(executionPolicy?.monitor));
@@ -7150,7 +7151,7 @@ export function issueRoutes(
     }
     if (req.body.executionPolicy !== undefined) {
       updateFields.executionPolicy = applyActorMonitorScheduledBy(
-        normalizeIssueExecutionPolicy(req.body.executionPolicy),
+        normalizeRequestedIssueExecutionPolicy(req.body.executionPolicy),
         actor.actorType,
       );
     }

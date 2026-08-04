@@ -374,6 +374,33 @@ Interpretation:
 
 There is **no separate execution-decision endpoint**. Review and approval decisions are submitted through `PATCH /api/issues/:issueId`, and Paperclip records the decision row automatically.
 
+### Scheduling A Monitor (Wake Yourself Later)
+
+A monitor is how an issue gets a continuation path without polling. It is written **nested under `executionPolicy.monitor`**:
+
+```bash
+curl -X PATCH "$API/api/issues/$ISSUE_ID" -H "$AUTH" -H 'Content-Type: application/json' -d '{
+  "executionPolicy": {
+    "monitor": {
+      "nextCheckAt": "2026-01-01T00:00:00.000Z",
+      "notes": "What to check, and what to do with each outcome.",
+      "scheduledBy": "assignee",
+      "maxAttempts": 8
+    }
+  }
+}'
+```
+
+**The write shape and the read shape differ, and this is the single most common mistake.** The issue row *reads back* flat — `monitorNextCheckAt`, `monitorNotes`, `monitorScheduledBy` — but those keys are **not accepted on write**. Sending them is rejected with `400 Validation error` and an `unrecognized_keys` detail; it does not schedule anything.
+
+- `nextCheckAt` is required. `notes` is capped at 500 characters — rewrite it, do not append.
+- `executionPolicy` is replaced wholesale, not merged. A PATCH that sets `executionPolicy` **without** a `monitor` clears any monitor the issue had, so re-send `stages` alongside `monitor` if the issue has review gates.
+- To disarm deliberately, send `"executionPolicy": null`, or a policy with no `monitor`.
+- Monitors can only be scheduled on an issue assigned to an agent in `in_progress` or `in_review`.
+- Only the assignee agent or a board user may manage a monitor, and a peer agent writing to an issue under another agent's active checkout is refused with `409 Issue is checked out by another agent`.
+
+**Always read `monitorNextCheckAt` back after any `executionPolicy` PATCH.** Verify against the value you *sent* — a read-back that matches what was already there is not evidence your write landed.
+
 ### Cross-Agent Review Gates
 
 Use native execution stages for cross-agent code or deliverable review gates. The gate belongs on the source issue's `executionPolicy.stages[]`, with the reviewer or approver listed in `participants[]` and the stage `type` set to `review` or `approval`.
